@@ -27,15 +27,55 @@ class ColoredFormatter(logging.Formatter):
         'CRITICAL': Fore.MAGENTA
     }
 
+    DISPLAY_LEVELS = {
+        'WARNING': 'WARN',
+    }
+
+    @classmethod
+    def _prefix(cls, level_name):
+        display_name = cls.DISPLAY_LEVELS.get(level_name, level_name)
+        label = f"[{display_name}]"
+        if len(label) >= len("[ERROR] "):
+            return label + " "
+        return label.ljust(len("[ERROR] "))
+
+    @classmethod
+    def _colored_line(cls, level_name, text):
+        return f"{cls.COLORS.get(level_name, '')}{text}{Style.RESET_ALL}"
+
     def format(self, record):
-        if not hasattr(record, 'target'):
-            record.target = '-'  # Default value if 'target' is not provided
-        log_color = self.COLORS.get(record.levelname, '')
-        log_format = (
-            f"{log_color}[%(levelname)s]\t%(target)s:\t%(message)s{Style.RESET_ALL}"
-        )
-        formatter = logging.Formatter(log_format)
-        return formatter.format(record)
+        target = getattr(record, 'target', '-')
+        is_summary = getattr(record, 'summary', False)
+        if is_summary:
+            header = f"{target}:\t{record.getMessage()}"
+        else:
+            header = f"{self._prefix(record.levelname)}{target}:\t{record.getMessage()}"
+        lines = [self._colored_line(record.levelname, header)]
+
+        details = list(getattr(record, 'details', ()) or ())
+        for index, detail in enumerate(details):
+            try:
+                detail_level, detail_text = detail
+            except (TypeError, ValueError):
+                detail_level, detail_text = record.levelname, str(detail)
+            if isinstance(detail_level, int):
+                detail_level = logging.getLevelName(detail_level)
+            branch = '└──' if index == len(details) - 1 else '├──'
+            lines.append(
+                self._colored_line(
+                    str(detail_level),
+                    f"  {branch} {detail_text}",
+                )
+            )
+
+        if record.exc_info:
+            lines.append(self.formatException(record.exc_info))
+        if record.stack_info:
+            lines.append(self.formatStack(record.stack_info))
+        rendered = "\n".join(lines)
+        if is_summary and getattr(record, 'summary_first', False):
+            return "\n" + rendered
+        return rendered
 handler = logging.StreamHandler()
 handler.setFormatter(ColoredFormatter())
 logging.basicConfig(level=logging.INFO, handlers=[handler])
@@ -47,7 +87,7 @@ logging.basicConfig(level=logging.INFO, handlers=[handler])
 # definitions
 # ========================================
 SIDECAR_EXTENSIONS = ['.aae', '.xmp', '.json', '.txt', '.srt', '.xml', '.csv', '.ini', '.yaml', '.yml', '.md', '.log', '.nfo', '.sub', '.idx', '.mta', '.vtt', '.lrc']
-IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.tiff', '.tif', '.psd', '.heic', '.nef', '.gif', '.bmp', '.dng', '.raw', '.svg', '.webp', '.cr2', '.arw', '.orf', '.rw2', '.ico', '.eps', '.ai', '.indd']
+IMAGE_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.tiff', '.tif', '.psd', '.heic', '.heif', '.nef', '.gif', '.bmp', '.dng', '.raw', '.svg', '.webp', '.cr2', '.arw', '.orf', '.rw2', '.ico', '.eps', '.ai', '.indd']
 VIDEO_EXTENSIONS = ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.webm', '.3gp', '.mpeg', '.mpg', '.m4v', '.mts', '.ts', '.vob', '.mxf', '.ogv', '.rm', '.divx', '.asf', '.f4v', '.m2ts', '.nev']
 OTHER_EXTENSIONS = ['.gpx', '.kmz', '.kml']
 JUNK_FILENAMES = ["desktop.ini", ".DS_Store", "Thumbs.db", ".Spotlight-V100", ".Trashes", "__MACOSX"]
@@ -411,8 +451,16 @@ class RunSummary:
         """Log one or more human lines, then a compact JSON line at DEBUG."""
         self.stop()
         # Human-readable lines
-        for line in lines:
-            logging.log(level, line, extra={'target': 'SUMMARY'})
+        for index, line in enumerate(lines):
+            logging.log(
+                level,
+                line,
+                extra={
+                    'target': 'SUMMARY',
+                    'summary': True,
+                    'summary_first': index == 0,
+                },
+            )
         # Optional JSON line for machines
         try:
             payload = {

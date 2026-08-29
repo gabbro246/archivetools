@@ -2,3 +2,5 @@ pyzipper
 piexif
 Pillow
 colorama
+rawpy
+pillow-heif

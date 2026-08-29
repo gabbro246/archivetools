@@ -15,6 +15,8 @@ setup(
         "piexif",
         "Pillow",
         "colorama",
+        "rawpy",
+        "pillow-heif",
     ],
     entry_points={
         "console_scripts": [

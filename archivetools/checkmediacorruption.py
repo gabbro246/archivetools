@@ -1,120 +1,511 @@
-import os
 import argparse
 import logging
-from archivetools import __version__, MEDIA_EXTENSIONS, RunSummary
-from PIL import Image
+import os
 import subprocess
+import xml.etree.ElementTree as ElementTree
+import zipfile
+import threading
+from contextlib import contextmanager
+from enum import Enum
 
-def check_image_file(path):
+from PIL import Image, ImageFile, UnidentifiedImageError
+
+from archivetools import (
+    IMAGE_EXTENSIONS,
+    MEDIA_EXTENSIONS,
+    OTHER_EXTENSIONS,
+    VIDEO_EXTENSIONS,
+    RunSummary,
+    __version__,
+)
+
+try:
+    import rawpy
+except ImportError:
+    rawpy = None
+
+try:
+    from pillow_heif import register_heif_opener
+except ImportError:
+    register_heif_opener = None
+
+
+class ValidationStatus(str, Enum):
+    OK = "OK"
+    READABLE_DAMAGED = "READABLE_DAMAGED"
+    CORRUPT = "CORRUPT"
+    UNSUPPORTED = "UNSUPPORTED"
+    ERROR = "ERROR"
+
+
+PILLOW_IMAGE_EXTENSIONS = {
+    ".jpg", ".jpeg", ".png", ".tiff", ".tif", ".bmp", ".gif",
+    ".webp", ".ico",
+}
+HEIF_EXTENSIONS = {".heic", ".heif"}
+RAW_EXTENSIONS = {".nef", ".dng", ".raw", ".cr2", ".arw", ".orf", ".rw2"}
+UNSUPPORTED_IMAGE_EXTENSIONS = {".psd", ".svg", ".eps", ".ai", ".indd"}
+
+FFMPEG_UNSUPPORTED_MESSAGES = (
+    "decoder not found",
+    "no decoder found",
+    "not found for input stream",
+    "unknown decoder",
+    "unsupported codec",
+    "codec is not supported",
+    "not currently supported",
+    "operation not implemented",
+    "function not implemented",
+)
+
+
+JPEG_EXTENSIONS = {".jpg", ".jpeg"}
+JPEG_TRUNCATION_MESSAGES = ("image file is truncated",)
+_PILLOW_TRUNCATION_LOCK = threading.RLock()
+
+def _result(status, message=""):
+    return status, message.strip()
+
+
+def _check_file_access(path):
     try:
+        with open(path, "rb"):
+            pass
+    except OSError as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+    return None
+
+
+@contextmanager
+def _pillow_truncated_images(enabled):
+    """Temporarily set Pillow truncation handling and always restore it."""
+    with _PILLOW_TRUNCATION_LOCK:
+        previous = ImageFile.LOAD_TRUNCATED_IMAGES
+        ImageFile.LOAD_TRUNCATED_IMAGES = enabled
+        try:
+            yield
+        finally:
+            ImageFile.LOAD_TRUNCATED_IMAGES = previous
+
+
+def _verify_image(path):
+    with _pillow_truncated_images(False):
         with Image.open(path) as img:
             img.verify()
-        return True, ""
-    except Exception as e:
-        return False, str(e)
 
-def check_video_file(path):
-    # Try a minimal ffprobe read to ensure the file is decodable and has duration
+
+def _decode_all_image_frames(path, allow_truncated=False):
+    with _pillow_truncated_images(allow_truncated):
+        with Image.open(path) as img:
+            frame_count = int(getattr(img, "n_frames", 1) or 1)
+            if frame_count < 1:
+                raise OSError("image contains no decodable frames")
+            for frame_index in range(frame_count):
+                img.seek(frame_index)
+                img.load()
+
+
+def _is_allowlisted_jpeg_truncation(path, error):
+    if os.path.splitext(path)[1].lower() not in JPEG_EXTENSIONS:
+        return False
+    message = str(error).lower()
+    return any(marker in message for marker in JPEG_TRUNCATION_MESSAGES)
+
+
+def _ffmpeg_decodes_still_image(path):
     try:
         result = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", path],
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-i", path,
+                "-map", "0:v:0",
+                "-frames:v", "1",
+                "-f", "framemd5",
+                "-",
+            ],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=10
         )
-        if result.returncode != 0:
-            return False, result.stderr.strip()
-        if not result.stdout.strip():
-            return False, "ffprobe could not read duration (possible corruption)"
-        return True, ""
-    except Exception as e:
-        return False, str(e)
+    except FileNotFoundError:
+        return None, "ffmpeg is not installed or not on PATH"
+    except OSError as exc:
+        return None, str(exc)
+    except Exception as exc:
+        return None, str(exc)
+
+    if result.returncode != 0:
+        message = (result.stderr or "").strip() or f"ffmpeg exited with status {result.returncode}"
+        return False, message
+
+    frame_lines = [
+        line for line in (result.stdout or "").splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    if not frame_lines:
+        return False, "ffmpeg completed without producing a decoded frame"
+    return True, ""
+
+
+def _check_readable_damaged_jpeg(path, strict_error):
+    try:
+        _decode_all_image_frames(path, allow_truncated=True)
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        return _result(
+            ValidationStatus.CORRUPT,
+            f"{strict_error}; tolerant JPEG decode also failed: {exc}",
+        )
+    except Exception as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+
+    ffmpeg_ok, ffmpeg_message = _ffmpeg_decodes_still_image(path)
+    if ffmpeg_ok is None:
+        return _result(
+            ValidationStatus.ERROR,
+            f"could not independently confirm readable JPEG: {ffmpeg_message}",
+        )
+    if not ffmpeg_ok:
+        return _result(
+            ValidationStatus.CORRUPT,
+            f"{strict_error}; independent FFmpeg decode failed: {ffmpeg_message}",
+        )
+
+    return _result(
+        ValidationStatus.READABLE_DAMAGED,
+        f"strict decode failed but tolerant Pillow and FFmpeg decoding succeeded: {strict_error}",
+    )
+
+
+def check_image_file(path):
+    """Strictly verify and fully decode every image frame."""
+    access_error = _check_file_access(path)
+    if access_error:
+        return access_error
+
+    try:
+        _verify_image(path)
+        _decode_all_image_frames(path)
+        return _result(ValidationStatus.OK)
+    except (UnidentifiedImageError, OSError, SyntaxError, ValueError) as exc:
+        if _is_allowlisted_jpeg_truncation(path, exc):
+            return _check_readable_damaged_jpeg(path, str(exc))
+        return _result(ValidationStatus.CORRUPT, str(exc))
+    except Exception as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+
+
+def check_heif_file(path):
+    if register_heif_opener is None:
+        return _result(
+            ValidationStatus.UNSUPPORTED,
+            "HEIF validation requires the pillow-heif package",
+        )
+
+    try:
+        register_heif_opener()
+    except Exception as exc:
+        return _result(ValidationStatus.ERROR, f"could not initialize HEIF decoder: {exc}")
+    return check_image_file(path)
+
+
+def check_raw_file(path):
+    access_error = _check_file_access(path)
+    if access_error:
+        return access_error
+    if rawpy is None:
+        return _result(
+            ValidationStatus.UNSUPPORTED,
+            "RAW validation requires the rawpy package",
+        )
+
+    try:
+        with rawpy.imread(path) as raw:
+            raw.postprocess()
+        return _result(ValidationStatus.OK)
+    except Exception as exc:
+        exception_name = type(exc).__name__
+        if exception_name == "LibRawFileUnsupportedError":
+            return _result(ValidationStatus.UNSUPPORTED, str(exc))
+        if isinstance(exc, (PermissionError, FileNotFoundError, MemoryError)):
+            return _result(ValidationStatus.ERROR, str(exc))
+        if exception_name.startswith("LibRaw") or isinstance(exc, (OSError, ValueError)):
+            return _result(ValidationStatus.CORRUPT, str(exc))
+        return _result(ValidationStatus.ERROR, str(exc))
+
+
+def check_video_file(path):
+    """Decode every video stream from beginning to end with ffmpeg."""
+    access_error = _check_file_access(path)
+    if access_error:
+        return access_error
+
+    try:
+        result = subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel", "error",
+                "-xerror",
+                "-err_detect", "explode",
+                "-i", path,
+                "-map", "0:v",
+                "-f", "null",
+                "-",
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError:
+        return _result(ValidationStatus.ERROR, "ffmpeg is not installed or not on PATH")
+    except OSError as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+    except Exception as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+
+    if result.returncode == 0:
+        return _result(ValidationStatus.OK)
+
+    message = (result.stderr or "").strip() or f"ffmpeg exited with status {result.returncode}"
+    message_lower = message.lower()
+    if any(marker in message_lower for marker in FFMPEG_UNSUPPORTED_MESSAGES):
+        return _result(ValidationStatus.UNSUPPORTED, message)
+    return _result(ValidationStatus.CORRUPT, message)
+
+
+def _xml_root_name(root):
+    return root.tag.rsplit("}", 1)[-1].lower() if isinstance(root.tag, str) else ""
+
+
+def _parse_xml(source, expected_root):
+    tree = ElementTree.parse(source)
+    root_name = _xml_root_name(tree.getroot())
+    if root_name != expected_root:
+        raise ValueError(f"expected <{expected_root}> root element, found <{root_name or 'unknown'}>")
+
+
+def check_xml_geo_file(path, expected_root):
+    access_error = _check_file_access(path)
+    if access_error:
+        return access_error
+    try:
+        _parse_xml(path, expected_root)
+        return _result(ValidationStatus.OK)
+    except (ElementTree.ParseError, ValueError) as exc:
+        return _result(ValidationStatus.CORRUPT, str(exc))
+    except OSError as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+    except Exception as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+
+
+def check_kmz_file(path):
+    access_error = _check_file_access(path)
+    if access_error:
+        return access_error
+    try:
+        with zipfile.ZipFile(path) as archive:
+            bad_member = archive.testzip()
+            if bad_member:
+                return _result(
+                    ValidationStatus.CORRUPT,
+                    f"CRC check failed for archived file: {bad_member}",
+                )
+
+            kml_members = [
+                name for name in archive.namelist()
+                if not name.endswith("/") and name.lower().endswith(".kml")
+            ]
+            if not kml_members:
+                return _result(ValidationStatus.CORRUPT, "KMZ archive contains no KML file")
+
+            for member in kml_members:
+                with archive.open(member) as kml_file:
+                    _parse_xml(kml_file, "kml")
+        return _result(ValidationStatus.OK)
+    except (zipfile.BadZipFile, ElementTree.ParseError, ValueError, RuntimeError) as exc:
+        return _result(ValidationStatus.CORRUPT, str(exc))
+    except OSError as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+    except Exception as exc:
+        return _result(ValidationStatus.ERROR, str(exc))
+
+
+def validate_media_file(path):
+    ext = os.path.splitext(path)[1].lower()
+
+    if ext in PILLOW_IMAGE_EXTENSIONS:
+        return check_image_file(path)
+    if ext in HEIF_EXTENSIONS:
+        return check_heif_file(path)
+    if ext in RAW_EXTENSIONS:
+        return check_raw_file(path)
+    if ext in UNSUPPORTED_IMAGE_EXTENSIONS:
+        return _result(
+            ValidationStatus.UNSUPPORTED,
+            f"no reliable full-file validator is available for {ext}",
+        )
+    if ext in VIDEO_EXTENSIONS:
+        return check_video_file(path)
+    if ext == ".gpx":
+        return check_xml_geo_file(path, "gpx")
+    if ext == ".kml":
+        return check_xml_geo_file(path, "kml")
+    if ext == ".kmz":
+        return check_kmz_file(path)
+    if ext in IMAGE_EXTENSIONS or ext in OTHER_EXTENSIONS or ext in MEDIA_EXTENSIONS:
+        return _result(
+            ValidationStatus.UNSUPPORTED,
+            f"no format-specific validator is available for {ext}",
+        )
+    return _result(ValidationStatus.UNSUPPORTED, "file extension is not in MEDIA_EXTENSIONS")
+
+
+def _record_result(summary, status):
+    summary.inc(status.value.lower())
+
+
+def _log_folder_result(
+    folder_path,
+    counts,
+    skipped_extensions,
+    damaged_files,
+    failed_files,
+):
+    checked = sum(counts.values())
+    passed = counts[ValidationStatus.OK]
+    damaged = counts[ValidationStatus.READABLE_DAMAGED]
+    corrupt = counts[ValidationStatus.CORRUPT]
+    errors = counts[ValidationStatus.ERROR]
+    skipped = counts[ValidationStatus.UNSUPPORTED]
+    failed = corrupt + errors
+    error_word = "error" if errors == 1 else "errors"
+
+    if not damaged and not failed and not skipped:
+        logging.log(
+            logging.INFO,
+            f"{checked} checked — all OK.",
+            extra={"target": folder_path},
+        )
+        return
+
+    message = (
+        f"{checked} checked — {passed} passed, {damaged} readable damaged, "
+        f"{failed} failed ({corrupt} corrupt, {errors} {error_word}), "
+        f"{skipped} skipped."
+    )
+
+    details = []
+    if skipped_extensions:
+        details.append(
+            (logging.WARNING, "SKIPPED: " + ", ".join(sorted(skipped_extensions)))
+        )
+    for damaged_file in sorted(damaged_files):
+        details.append((logging.WARNING, f"DAMAGED: {damaged_file}"))
+    for status, failed_file in sorted(failed_files):
+        details.append((logging.ERROR, f"{status}: {failed_file}"))
+
+    level = logging.ERROR if failed else logging.WARNING
+    logging.log(
+        level,
+        message,
+        extra={"target": folder_path, "details": details},
+    )
+
 
 def check_media_files(folder, verbose=False, summary=None):
-    s = summary  # summary tracker (optional)
+    summary = summary or RunSummary()
+
     for root, _, files in os.walk(folder):
-        all_ok = True
-        if files:
-            if s: s.inc("folders_scanned")
-        corrupt_files = []
-        for name in files:
-            ext = os.path.splitext(name)[1].lower()
-            file_path = os.path.join(root, name)
-            if ext in MEDIA_EXTENSIONS:
-                if s: s.inc("scanned")
-                if ext in ['.jpg', '.jpeg', '.png', '.tiff', '.tif', '.bmp', '.gif', '.webp', '.heic', '.heif', '.raw', '.dng', '.cr2', '.arw', '.orf', '.rw2', '.ico', '.eps', '.ai', '.indd']:
-                    ok, msg = check_image_file(file_path)
-                elif ext in ['.mp4', '.mov', '.avi', '.mkv', '.flv', '.wmv', '.m4v', '.3gp', '.mpeg', '.mpg', '.m4v', '.mts', '.ts', '.vob', '.mxf', '.ogv', '.rm', '.divx', '.asf', '.f4v', '.m2ts', '.webm']:
-                    ok, msg = check_video_file(file_path)
-                else:
-                    try:
-                        with open(file_path, "rb") as f:
-                            f.read(512)
-                        ok, msg = True, ""
-                    except Exception as e:
-                        ok, msg = False, str(e)
-                if not ok:
-                    all_ok = False
-                    corrupt_files.append((name, msg))
-                    logging.error(f"Corruption detected: {msg}", extra={'target': name})
-                    if s:
-                        s.inc('corrupt')
-                        if 'timeout' in msg.lower():
-                            s.inc('timeouts')
-                        # keep a few sample notes
-                        if len(getattr(s, 'notes', [])) < 3:
-                            s.note(f"{name}: {msg}")
-                else:
-                    if s: s.inc('ok')
-                    if verbose:
-                        logging.info("File OK.", extra={'target': name})
         if not files:
             continue
-        if all_ok and not verbose:
-            logging.info("All media files OK.", extra={'target': os.path.relpath(root, folder)})
+
+        summary.inc("folders_scanned")
+        counts = {status: 0 for status in ValidationStatus}
+        skipped_extensions = set()
+        damaged_files = []
+        failed_files = []
+
+        for name in sorted(files):
+            summary.inc("scanned")
+            file_path = os.path.join(root, name)
+            status, _ = validate_media_file(file_path)
+            _record_result(summary, status)
+            counts[status] += 1
+
+            if status is ValidationStatus.UNSUPPORTED:
+                extension = os.path.splitext(name)[1].lower()
+                skipped_extensions.add(extension or "[no extension]")
+            elif status is ValidationStatus.READABLE_DAMAGED:
+                damaged_files.append(name)
+            elif status in (ValidationStatus.CORRUPT, ValidationStatus.ERROR):
+                failed_files.append((status.value, name))
+
+        _log_folder_result(
+            os.path.relpath(root, folder),
+            counts,
+            skipped_extensions,
+            damaged_files,
+            failed_files,
+        )
+
+    return summary
+
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Checks all media files in a folder and its subfolders. Only logs OK for whole subfolders unless --verbose is set.",
-        formatter_class=argparse.ArgumentDefaultsHelpFormatter
+        description=(
+            "Validates recognized media and reports other files as unsupported. "
+            "Logs one aggregate result per folder."
+        ),
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
-    parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')
-    parser.add_argument('-f', '--folder', required=True, help='Path to the folder to process')
-    parser.add_argument('--verbose', action='store_true', help='Enable verbose output')
+    parser.add_argument("-v", "--version", action="version", version=f"ArchiveTools {__version__}")
+    parser.add_argument("-f", "--folder", required=True, help="Path to the folder to process")
+    parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
 
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
     else:
         logging.getLogger().setLevel(logging.INFO)
+    logging.getLogger("PIL").setLevel(logging.WARNING)
+    logging.getLogger("pillow_heif").setLevel(logging.WARNING)
 
-    # summary tracker
-    s = RunSummary()
-    check_media_files(args.folder, verbose=args.verbose, summary=s)
+    summary = check_media_files(args.folder, verbose=args.verbose)
+    scanned = summary["scanned"] or 0
+    ok = summary["ok"] or 0
+    readable_damaged = summary["readable_damaged"] or 0
+    corrupt = summary["corrupt"] or 0
+    unsupported = summary["unsupported"] or 0
+    errors = summary["error"] or 0
+    corrupt_pct = (100.0 * corrupt / scanned) if scanned else 0.0
+    error_word = "error" if errors == 1 else "errors"
 
-    scanned = s['scanned'] or 0
-    ok = s['ok'] or 0
-    corrupt = s['corrupt'] or 0
-    timeouts = s['timeouts'] or 0
+    lines = [
+        (
+            f"Scanned {scanned} files in {summary.duration_hms} — "
+            f"{ok} OK, {readable_damaged} readable damaged, {corrupt} corrupt ({corrupt_pct:.2f}%), "
+            f"{unsupported} unsupported, {errors} {error_word}."
+        )
+    ]
 
-    pct = (100.0 * corrupt / scanned) if scanned else 0.0
-    line1 = f"Scanned {scanned} media files in {s.duration_hms} — {ok} OK, {corrupt} corrupt ({pct:.2f}%)."
-    line2 = f"Timeouts: {timeouts}." if timeouts else None
+    summary.emit_lines(
+        lines,
+        json_extra={
+            "scanned": scanned,
+            "ok": ok,
+            "readable_damaged": readable_damaged,
+            "corrupt": corrupt,
+            "unsupported": unsupported,
+            "errors": errors,
+        },
+    )
 
-    # include up to 3 example corrupt files
-    examples = getattr(s, 'notes', [])[:3]
-    line3 = None
-    if corrupt and examples:
-        line3 = "Examples: " + "; ".join(examples)
-
-    lines = [line1]
-    if line2: lines.append(line2)
-    if line3: lines.append(line3)
-
-    s.emit_lines(lines, json_extra={
-        'scanned': scanned, 'ok': ok, 'corrupt': corrupt, 'timeouts': timeouts
-    })
 
 if __name__ == "__main__":
     main()

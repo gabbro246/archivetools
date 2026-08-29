@@ -71,7 +71,9 @@ python cleanup.py --folder [target_folder] [--verbose]
 
 ### Check Media Files for Corruption
 
-This script recursively checks all media files in a folder and its subfolders for corruption. It attempts to open each file (images, videos, and other media formats) and logs whether it could be opened successfully or logs the error message if corruption is detected. Only subdirectories that are completely OK are logged (unless `--verbose` is set, in which case every file is logged). All supported media file extensions are defined centrally in `_atcore.py`.
+This script recursively checks every file in a folder and its subfolders. Recognized images and RAW photos are fully decoded, videos are decoded from beginning to end with FFmpeg, and GPX/KML/KMZ files are parsed. Files outside the recognized media extension list are reported as `UNSUPPORTED`. Each file is classified as `OK`, `READABLE_DAMAGED`, `CORRUPT`, `UNSUPPORTED`, or `ERROR`; only files that complete strict format-specific validation count as OK. JPEGs with an allowlisted truncation error are reported as readable but damaged only when complete tolerant Pillow decoding and an independent FFmpeg frame decode both succeed. Every frame of multi-frame images is checked.
+
+FFmpeg must be installed and available on `PATH` for video validation. One grouped result is logged per folder containing files. Skipped extensions and each readable-damaged, corrupt, or error file are shown as color-coded tree entries below the folder result. Folders where everything passes simply report that all files are OK.
 
 ```bash
 python checkmediacorruption.py --folder [target_folder] [--verbose]
