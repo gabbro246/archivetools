@@ -1,6 +1,26 @@
+## 4.0.0
+
+- The required `-f/--folder` option has been removed from every command. Put the path directly after the command instead: use `command TARGET`, not `command --folder TARGET`.
+- Commands that accept files process only the selected file and leave neighboring files untouched. See the table below for each command's file and folder behavior.
+- `convertfolderstozips FOLDER` archives each immediate subfolder by default. Use `--single` to archive `FOLDER` itself; file targets are rejected.
+- `convertzipstofolders FILE.zip` extracts only that ZIP and keeps it. A folder target extracts its immediate ZIPs and removes each one after successful verification.
+- Unsupported selected files are left unchanged and clearly report: `Selected file is not supported by this command.`
+
+| Script | File target | Folder target |
+| --- | --- | --- |
+| `organizebydate` | Organizes only the selected media file and its sidecars. Unsupported files show a warning. | Organizes supported files directly inside the folder. |
+| `flattenfolder` | Moves only the selected file one level upward. | Moves files from subfolders into the target folder. |
+| `convertfolderstozips` | Not accepted; files produce an error. | Archives each immediate subfolder by default, or the target folder itself with `--single`. Verified source folders are removed. |
+| `convertzipstofolders` | Extracts one `.zip` file and keeps it. Other file types produce an error. | Extracts immediate ZIP files and removes them after successful verification. |
+| `deleteduplicates` | Checks for identical copies but can delete only the selected file. Unsupported files show a warning. | Recursively finds and removes duplicate copies. |
+| `setdates` | Updates only the selected media file and its sidecars. Unsupported files show a warning. | Updates supported files directly inside the folder. |
+| `cleanup` | Deletes the selected file only when it is junk or an empty sidecar. | Recursively removes junk, empty sidecars, and empty folders. |
+| `checkmediacorruption` | Checks only the selected file. Unsupported files show a warning. | Recursively checks all files. |
+
 ## 3.3.1
 
 - Logs now use aligned labels, color-coded issue trees, and clearly separated summaries.
+- Media checks can now move damaged and corrupt files into separate subfolders with `--move`.
 
 ## 3.3.0
 

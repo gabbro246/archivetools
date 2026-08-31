@@ -1,7 +1,7 @@
 import os
 import shutil
 import argparse
-from archivetools import __version__, logging, RunSummary
+from archivetools import __version__, logging, RunSummary, resolve_target
 
 
 def get_new_name(base, extension, target_folder, verbose=False):
@@ -152,19 +152,48 @@ def flatten_folder(root_folder, rename_files, depth=None, verbose=False, summary
             s.set("depth_limit", int(depth))
 
 
+def flatten_file(file_path, rename_files, verbose=False, summary=None):
+    """Move only the selected file one directory level upward."""
+    s = summary
+    source_folder = os.path.dirname(file_path)
+    target_folder = os.path.dirname(source_folder)
+    name = os.path.basename(file_path)
+    if source_folder == target_folder:
+        logging.info("File is already at the filesystem root. Nothing to do.", extra={"target": name})
+        return
+
+    if s:
+        s.inc("found")
+        s.set("max_depth_traversed", 1)
+    destination = os.path.join(target_folder, name)
+    if os.path.exists(destination):
+        if rename_files:
+            base, extension = os.path.splitext(name)
+            new_name = get_new_name(base, extension, target_folder, verbose=verbose)
+            destination = os.path.join(target_folder, new_name)
+            if s: s.inc("renamed")
+        else:
+            logging.warning("Skipping - File with same name exists one level up.", extra={"target": name})
+            if s: s.inc("skipped_conflict")
+            return
+
+    try:
+        if verbose:
+            logging.debug("Moving file one level up to %s", target_folder, extra={"target": name})
+        shutil.move(file_path, destination)
+        if s: s.inc("moved")
+        logging.info("Moved file one level up to %s", target_folder, extra={"target": os.path.basename(destination)})
+    except OSError as exc:
+        logging.error("File could not be moved: %s", exc, extra={"target": name})
+        if s: s.inc("errors")
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Flattens a folder by moving files from subfolders into the root, optionally renaming on conflicts and removing empty folders.",
+        description="Flattens a folder into itself, or moves one selected file up by one directory level.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("-v", "--version", action="version", version=f"ArchiveTools {__version__}")
-    parser.add_argument(
-        "-f",
-        "--folder",
-        type=str,
-        required=True,
-        help="Path to the folder to flatten",
-    )
+    parser.add_argument("target", help="File or folder to flatten")
     parser.add_argument(
         "--rename",
         action="store_true",
@@ -174,6 +203,11 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
 
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     logging.getLogger().setLevel(logging.DEBUG if args.verbose else logging.INFO)
 
     # summary tracker
@@ -182,7 +216,12 @@ def main():
     if args.depth is not None:
         s.set("depth_limit", int(args.depth))
 
-    flatten_folder(args.folder, args.rename, args.depth, verbose=args.verbose, summary=s)
+    if target_kind == "file":
+        if args.depth is not None:
+            logging.warning("--depth applies only to folder targets and was ignored.", extra={"target": os.path.basename(target)})
+        flatten_file(target, args.rename, verbose=args.verbose, summary=s)
+    else:
+        flatten_folder(target, args.rename, args.depth, verbose=args.verbose, summary=s)
 
     # emit summary
     found = s["found"] or 0
@@ -205,6 +244,7 @@ def main():
     s.emit_lines(
         [line1, line2],
         json_extra={
+            "target_mode": target_kind,
             "found": found,
             "moved": moved,
             "renamed": renamed,

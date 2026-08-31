@@ -3,20 +3,37 @@
 | Flag               | Description                                                                                                                                      | Required | Scripts                                                   |
 | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------ | -------- | --------------------------------------------------------- |
 | `-v`, `--version`  | Display script version.                                                                                                                          |          | All                                                       |
-| `-f`, `--folder`   | Path to target folder to process.                                                                                                                | yes      | All                                                       |
+| `TARGET`           | Positional path to an existing file or folder. Accepted target types depend on the command, as listed below.                                     | yes      | All                                                       |
 | `--mode`           | Mode for date selection. One of `default`, `oldest`, `newest`, `exif`, `ffprobe`, `sidecar`, `filename`, `folder`, `metadata`.                   |          | `organizebydate.py`, `setdates.py`, `deleteduplicates.py` |
 | `--rename`         | Rename files instead of skipping them if duplicates exist or conflicts occur.                                                                    |          | `organizebydate.py`, `flattenfolder.py`                   |
-| `--depth`          | Specifies folder flattening depth.                                                                                                               |          | `flattenfolder.py`                                        |
+| `-s`, `--single`   | Archive the target folder itself instead of each immediate subfolder.                                                                             |          | `convertfolderstozips.py`                                 |
+| `--depth`          | Specifies folder flattening depth. Ignored for a file target.                                                                                    |          | `flattenfolder.py`                                        |
 | `-d`, `--day`      | Organize by day (e.g., `YYYYMMDD`).                                                                                                              | yes\*    | `organizebydate.py`                                       |
 | `-w`, `--week`     | Organize by ISO week (e.g., `YYYYMMDD-YYYYMMDD - KWww`).                                                                                         | yes\*    | `organizebydate.py`                                       |
 | `-m`, `--month`    | Organize by month (e.g., `YYYYMMDD-YYYYMMDD - Februar`).                                                                                         | yes\*    | `organizebydate.py`                                       |
 | `-y`, `--year`     | Organize by year (e.g., `YYYY`).                                                                                                                 | yes\*    | `organizebydate.py`                                       |
 | `--force`          | Force overwrite of all timestamps, even if they already exist.                                                                                   |          | `setdates.py`                                             |
-| `--dry-run`        | Preview changes without modifying files or metadata.                                                                                             |          | `setdates.py`                                             |
+| `--move`           | Move readable-damaged and corrupt files into `DAMAGED` and `CORRUPT` subfolders without overwriting existing files.                              |          | `checkmediacorruption.py`                                 |
+| `--dry-run`        | Preview changes without modifying files or metadata.                                                                                             |          | `setdates.py`, `deleteduplicates.py`                      |
 | `--midnight-shift` | Treat early morning times (e.g., 00:00–03:00) as belonging to the previous day. Optional value in hours. Defaults to 3h if used without a value. |          | `organizebydate.py`                                       |
 | `--aes256`         | Enable AES-256 encryption or decryption. Optionally supply a password directly. If omitted, you will be prompted.                                |          | `convertfolderstozips.py`, `convertzipstofolders.py`      |
 | `--verbose`        | Enable verbose output with detailed logs for each processing step.                                                                               |          | All                                                       |
 
+
+### Target Behavior
+
+When a selected file is unsupported, every command reports: `Selected file is not supported by this command.`
+
+| Command                     | File target                                                      | Folder target                                                   |
+| --------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------- |
+| `organizebydate`            | Organizes only that media file.                                  | Organizes media files directly inside the folder.               |
+| `flattenfolder`             | Moves only that file one directory level upward.                 | Moves files from subfolders into the target folder.             |
+| `convertfolderstozips`      | Not accepted; the command exits with an error.                   | Converts immediate subfolders by default; `--single` converts the target folder itself. Verified source folders are removed. |
+| `convertzipstofolders`      | Extracts a `.zip` file and keeps the selected archive. Other file types cause an error. | Extracts immediate ZIPs and removes verified archives.          |
+| `deleteduplicates`          | May remove only the selected file if a preferred copy exists.    | Recursively removes duplicate groups from the folder tree.      |
+| `setdates`                  | Updates only that supported media file and its sidecars.         | Updates supported media files directly inside the folder.       |
+| `cleanup`                   | Checks only that file for junk or an empty sidecar.              | Recursively cleans files and folders.                            |
+| `checkmediacorruption`      | Validates only that file.                                        | Recursively validates all files.                                |
 
 ### `--mode` Options
 

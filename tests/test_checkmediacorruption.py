@@ -368,6 +368,79 @@ class MediaValidationTests(unittest.TestCase):
             extra={"target": str(Path("album") / "day")},
         )
 
+    def test_move_quarantines_damaged_and_corrupt_files(self):
+        for name in ("good.jpg", "recoverable.jpg", "bad.mp4", "failed.gpx"):
+            self.make_file(name)
+        results = {
+            "good.jpg": (checker.ValidationStatus.OK, ""),
+            "recoverable.jpg": (checker.ValidationStatus.READABLE_DAMAGED, "truncated"),
+            "bad.mp4": (checker.ValidationStatus.CORRUPT, "bad frames"),
+            "failed.gpx": (checker.ValidationStatus.ERROR, "permission denied"),
+        }
+        summary = RunSummary()
+
+        with mock.patch.object(
+            checker,
+            "validate_media_file",
+            side_effect=lambda path: results[Path(path).name],
+        ):
+            with mock.patch.object(checker.logging, "log") as folder_log:
+                checker.check_media_files(str(self.folder), summary=summary, move=True)
+
+        self.assertTrue((self.folder / "DAMAGED" / "recoverable.jpg").is_file())
+        self.assertTrue((self.folder / "CORRUPT" / "bad.mp4").is_file())
+        self.assertTrue((self.folder / "good.jpg").is_file())
+        self.assertTrue((self.folder / "failed.gpx").is_file())
+        self.assertFalse((self.folder / "recoverable.jpg").exists())
+        self.assertFalse((self.folder / "bad.mp4").exists())
+        self.assertEqual(2, summary["moved"])
+        self.assertEqual(0, summary["move_errors"] or 0)
+        self.assertEqual(
+            [
+                (checker.logging.WARNING, "DAMAGED: recoverable.jpg moved to DAMAGED/"),
+                (checker.logging.ERROR, "CORRUPT: bad.mp4 moved to CORRUPT/"),
+                (checker.logging.ERROR, "ERROR: failed.gpx"),
+            ],
+            folder_log.call_args.kwargs["extra"]["details"],
+        )
+
+    def test_move_renames_conflicts_without_overwriting(self):
+        corrupt_folder = self.folder / "CORRUPT"
+        corrupt_folder.mkdir()
+        (corrupt_folder / "bad.jpg").write_bytes(b"existing")
+        self.make_file("bad.jpg", b"new")
+
+        with mock.patch.object(
+            checker,
+            "validate_media_file",
+            return_value=(checker.ValidationStatus.CORRUPT, "broken"),
+        ):
+            with mock.patch.object(checker.logging, "log") as folder_log:
+                checker.check_media_files(str(self.folder), move=True)
+
+        self.assertEqual(b"existing", (corrupt_folder / "bad.jpg").read_bytes())
+        self.assertEqual(b"new", (corrupt_folder / "bad_1.jpg").read_bytes())
+        self.assertIn(
+            (checker.logging.ERROR, "CORRUPT: bad.jpg moved to CORRUPT/bad_1.jpg"),
+            folder_log.call_args.kwargs["extra"]["details"],
+        )
+
+    def test_move_skips_existing_quarantine_folders(self):
+        for folder_name in ("CORRUPT", "DAMAGED"):
+            quarantine = self.folder / folder_name
+            quarantine.mkdir()
+            (quarantine / "old.jpg").write_bytes(b"old")
+        self.make_file("good.jpg")
+
+        with mock.patch.object(
+            checker,
+            "validate_media_file",
+            return_value=(checker.ValidationStatus.OK, ""),
+        ) as validator:
+            checker.check_media_files(str(self.folder), move=True)
+
+        validator.assert_called_once_with(str(self.folder / "good.jpg"))
+
     def test_every_media_extension_has_an_explicit_route(self):
         routed = (
             checker.PILLOW_IMAGE_EXTENSIONS

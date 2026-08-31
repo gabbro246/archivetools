@@ -1,12 +1,11 @@
 import os
-import sys
 import argparse
 import datetime
 import logging
 import subprocess
 from PIL import Image, ExifTags
 import piexif
-from archivetools import __version__, get_dates_from_file, select_date, SIDECAR_EXTENSIONS, MEDIA_EXTENSIONS, RunSummary
+from archivetools import __version__, get_dates_from_file, select_date, SIDECAR_EXTENSIONS, MEDIA_EXTENSIONS, UNSUPPORTED_FILE_MESSAGE, RunSummary, resolve_target
 
 logging.basicConfig(level=logging.INFO, format="[%(levelname)s]\t%(target)s:\t%(message)s")
 
@@ -146,11 +145,11 @@ def set_selected_date(file_path, selected_date_info, current_dates, force=False,
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Sets the creation and modification timestamps for media files using the best available date from metadata, sidecar, or filename. Supports dry run and force mode.",
+        description="Sets dates on one media file or on all media files directly inside a folder.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')
-    parser.add_argument('-f', '--folder', type=str, required=True, help='Path to the folder to process')
+    parser.add_argument('target', help='Media file or folder to process')
     parser.add_argument('--force', action='store_true', help='Force overwrite of all timestamps regardless of age')
     parser.add_argument('--dry-run', action='store_true', help='Preview changes without modifying files')
     parser.add_argument('--mode', type=str, default='default', choices=[
@@ -159,12 +158,16 @@ def main():
     parser.add_argument('--verbose', action='store_true', help='Enable verbose output')
     args = parser.parse_args()
 
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
     else:
         logging.getLogger().setLevel(logging.INFO)
 
-    folder_path = args.folder
     mode = args.mode
     force = args.force
     dry_run = args.dry_run
@@ -175,25 +178,26 @@ def main():
     s.set('force', bool(force))
 
     if args.verbose:
-        logging.debug(f"Processing folder {folder_path} with mode={mode}", extra={'target': os.path.basename(folder_path)})
+        logging.debug(f"Processing {target_kind} {target} with mode={mode}", extra={'target': os.path.basename(target)})
 
-    if not os.path.isdir(folder_path):
-        logging.error("The specified path is not a directory.", extra={'target': os.path.basename(folder_path)})
-        sys.exit(1)
-
-    for file in os.listdir(folder_path):
-        file_path = os.path.join(folder_path, file)
-        if os.path.isfile(file_path) and os.path.splitext(file)[1].lower() in MEDIA_EXTENSIONS:
-            if s: s.inc('processed')
+    candidates = [target] if target_kind == 'file' else [
+        os.path.join(target, name) for name in os.listdir(target)
+    ]
+    for file_path in candidates:
+        file_name = os.path.basename(file_path)
+        if os.path.isfile(file_path) and os.path.splitext(file_name)[1].lower() in MEDIA_EXTENSIONS:
             if args.verbose:
-                logging.debug(f"Analyzing file: {file_path}", extra={'target': file})
+                logging.debug(f"Analyzing file: {file_path}", extra={'target': file_name})
             current_dates = get_dates_from_file(file_path)
             if args.verbose:
-                logging.debug(f"Detected dates for {file}: {current_dates}", extra={'target': file})
+                logging.debug(f"Detected dates for {file_name}: {current_dates}", extra={'target': file_name})
             selected_date_info = select_date(current_dates, mode)
             set_selected_date(file_path, selected_date_info, current_dates, force=force, dry_run=dry_run, verbose=args.verbose, summary=s)
-        elif args.verbose:
-            logging.debug(f"Skipping non-media file: {file_path}", extra={'target': file})
+        else:
+            if args.verbose:
+                logging.debug(f"Skipping non-media file: {file_path}", extra={'target': file_name})
+            if target_kind == 'file':
+                logging.warning(UNSUPPORTED_FILE_MESSAGE, extra={'target': file_name})
 
     # End-of-run summary
     processed = s['processed'] or 0
@@ -225,6 +229,7 @@ def main():
     if date_line: lines.append(date_line)
 
     s.emit_lines(lines, json_extra={
+        'target_mode': target_kind,
         'processed': processed,
         'updated': updated,
         'no_date': no_date,
@@ -240,7 +245,7 @@ def main():
     })
 
     if args.verbose:
-        logging.debug(f"Finished processing folder {folder_path}", extra={'target': os.path.basename(folder_path)})
+        logging.debug(f"Finished processing {target_kind} {target}", extra={'target': os.path.basename(target)})
 
 if __name__ == "__main__":
     main()

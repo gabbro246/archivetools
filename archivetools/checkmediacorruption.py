@@ -1,6 +1,7 @@
 import argparse
 import logging
 import os
+import shutil
 import subprocess
 import xml.etree.ElementTree as ElementTree
 import zipfile
@@ -14,8 +15,10 @@ from archivetools import (
     IMAGE_EXTENSIONS,
     MEDIA_EXTENSIONS,
     OTHER_EXTENSIONS,
+    UNSUPPORTED_FILE_MESSAGE,
     VIDEO_EXTENSIONS,
     RunSummary,
+    resolve_target,
     __version__,
 )
 
@@ -36,6 +39,12 @@ class ValidationStatus(str, Enum):
     CORRUPT = "CORRUPT"
     UNSUPPORTED = "UNSUPPORTED"
     ERROR = "ERROR"
+
+
+MOVE_FOLDERS = {
+    ValidationStatus.READABLE_DAMAGED: "DAMAGED",
+    ValidationStatus.CORRUPT: "CORRUPT",
+}
 
 
 PILLOW_IMAGE_EXTENSIONS = {
@@ -369,12 +378,51 @@ def _record_result(summary, status):
     summary.inc(status.value.lower())
 
 
+def _unique_move_destination(target_folder, filename):
+    destination = os.path.join(target_folder, filename)
+    if not os.path.lexists(destination):
+        return destination
+
+    base, extension = os.path.splitext(filename)
+    counter = 1
+    while True:
+        destination = os.path.join(target_folder, f"{base}_{counter}{extension}")
+        if not os.path.lexists(destination):
+            return destination
+        counter += 1
+
+
+def _move_flagged_file(file_path, status):
+    folder_name = MOVE_FOLDERS[status]
+    target_folder = os.path.join(os.path.dirname(file_path), folder_name)
+    try:
+        os.makedirs(target_folder, exist_ok=True)
+        destination = _unique_move_destination(
+            target_folder,
+            os.path.basename(file_path),
+        )
+        shutil.move(file_path, destination)
+    except OSError as exc:
+        return None, str(exc)
+
+    return destination, ""
+
+
+def _moved_file_detail(filename, destination):
+    destination_folder = os.path.basename(os.path.dirname(destination))
+    destination_name = os.path.basename(destination)
+    if destination_name == filename:
+        return f"{filename} moved to {destination_folder}/"
+    return f"{filename} moved to {destination_folder}/{destination_name}"
+
+
 def _log_folder_result(
     folder_path,
     counts,
     skipped_extensions,
     damaged_files,
     failed_files,
+    move_failed=False,
 ):
     checked = sum(counts.values())
     passed = counts[ValidationStatus.OK]
@@ -409,7 +457,7 @@ def _log_folder_result(
     for status, failed_file in sorted(failed_files):
         details.append((logging.ERROR, f"{status}: {failed_file}"))
 
-    level = logging.ERROR if failed else logging.WARNING
+    level = logging.ERROR if failed or move_failed else logging.WARNING
     logging.log(
         level,
         message,
@@ -417,10 +465,20 @@ def _log_folder_result(
     )
 
 
-def check_media_files(folder, verbose=False, summary=None):
+def check_media_files(target, verbose=False, summary=None, move=False):
     summary = summary or RunSummary()
+    file_target = os.path.isfile(target)
+    if file_target:
+        walks = [(os.path.dirname(target), [], [os.path.basename(target)])]
+    else:
+        walks = os.walk(target)
 
-    for root, _, files in os.walk(folder):
+    for root, directories, files in walks:
+        if move:
+            directories[:] = [
+                directory for directory in directories
+                if directory not in MOVE_FOLDERS.values()
+            ]
         if not files:
             continue
 
@@ -429,6 +487,7 @@ def check_media_files(folder, verbose=False, summary=None):
         skipped_extensions = set()
         damaged_files = []
         failed_files = []
+        move_failed = False
 
         for name in sorted(files):
             summary.inc("scanned")
@@ -437,20 +496,44 @@ def check_media_files(folder, verbose=False, summary=None):
             _record_result(summary, status)
             counts[status] += 1
 
+            if file_target and os.path.splitext(name)[1].lower() not in MEDIA_EXTENSIONS:
+                logging.warning(UNSUPPORTED_FILE_MESSAGE, extra={'target': name})
+                return summary
+
             if status is ValidationStatus.UNSUPPORTED:
                 extension = os.path.splitext(name)[1].lower()
                 skipped_extensions.add(extension or "[no extension]")
             elif status is ValidationStatus.READABLE_DAMAGED:
-                damaged_files.append(name)
+                if move:
+                    destination, move_error = _move_flagged_file(file_path, status)
+                    if move_error:
+                        move_failed = True
+                        summary.inc("move_errors")
+                        damaged_files.append(f"{name} — move failed: {move_error}")
+                    else:
+                        summary.inc("moved")
+                        damaged_files.append(_moved_file_detail(name, destination))
+                else:
+                    damaged_files.append(name)
             elif status in (ValidationStatus.CORRUPT, ValidationStatus.ERROR):
+                if move and status is ValidationStatus.CORRUPT:
+                    destination, move_error = _move_flagged_file(file_path, status)
+                    if move_error:
+                        move_failed = True
+                        summary.inc("move_errors")
+                        name = f"{name} — move failed: {move_error}"
+                    else:
+                        summary.inc("moved")
+                        name = _moved_file_detail(name, destination)
                 failed_files.append((status.value, name))
 
         _log_folder_result(
-            os.path.relpath(root, folder),
+            os.path.basename(target) if file_target else os.path.relpath(root, target),
             counts,
             skipped_extensions,
             damaged_files,
             failed_files,
+            move_failed,
         )
 
     return summary
@@ -459,15 +542,25 @@ def check_media_files(folder, verbose=False, summary=None):
 def main():
     parser = argparse.ArgumentParser(
         description=(
-            "Validates recognized media and reports other files as unsupported. "
+            "Validates one file or recursively validates a folder. "
             "Logs one aggregate result per folder."
         ),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("-v", "--version", action="version", version=f"ArchiveTools {__version__}")
-    parser.add_argument("-f", "--folder", required=True, help="Path to the folder to process")
+    parser.add_argument("target", help="File or folder to validate")
+    parser.add_argument(
+        "--move",
+        action="store_true",
+        help="Move readable-damaged and corrupt files into DAMAGED and CORRUPT subfolders",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
+
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -476,7 +569,7 @@ def main():
     logging.getLogger("PIL").setLevel(logging.WARNING)
     logging.getLogger("pillow_heif").setLevel(logging.WARNING)
 
-    summary = check_media_files(args.folder, verbose=args.verbose)
+    summary = check_media_files(target, verbose=args.verbose, move=args.move)
     scanned = summary["scanned"] or 0
     ok = summary["ok"] or 0
     readable_damaged = summary["readable_damaged"] or 0
@@ -494,15 +587,28 @@ def main():
         )
     ]
 
+    if args.move:
+        moved = summary["moved"] or 0
+        move_errors = summary["move_errors"] or 0
+        moved_word = "file" if moved == 1 else "files"
+        move_error_word = "error" if move_errors == 1 else "errors"
+        lines.append(
+            f"Moved {moved} flagged {moved_word} with "
+            f"{move_errors} move {move_error_word}."
+        )
+
     summary.emit_lines(
         lines,
         json_extra={
+            "target_mode": target_kind,
             "scanned": scanned,
             "ok": ok,
             "readable_damaged": readable_damaged,
             "corrupt": corrupt,
             "unsupported": unsupported,
             "errors": errors,
+            "moved": summary["moved"] or 0,
+            "move_errors": summary["move_errors"] or 0,
         },
     )
 

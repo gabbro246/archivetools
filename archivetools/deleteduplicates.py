@@ -1,5 +1,4 @@
 import os
-import sys
 import argparse
 import logging
 from collections import defaultdict
@@ -9,7 +8,9 @@ from archivetools import (
     select_date,
     calculate_file_hash,
     MEDIA_EXTENSIONS,
+    UNSUPPORTED_FILE_MESSAGE,
     RunSummary,
+    resolve_target,
 )
 
 def prioritize_file(files, mode="default", verbose=False):
@@ -114,13 +115,89 @@ def process_folder(folder_path, mode="default", dry_run=False, verbose=False, su
         s.set('largest_set', int(largest_set))
         s.set('mode', mode)
 
+def process_file(file_path, mode="default", dry_run=False, verbose=False, summary=None):
+    """Delete only the target file when a preferred identical copy exists."""
+    s = summary
+    name = os.path.basename(file_path)
+    extension = os.path.splitext(name)[1].lower()
+    if extension not in MEDIA_EXTENSIONS:
+        logging.warning(UNSUPPORTED_FILE_MESSAGE, extra={'target': name})
+        return
+
+    try:
+        anchor_hash = calculate_file_hash(file_path)
+    except Exception as exc:
+        logging.error("Failed to hash target file: %s", exc, extra={'target': name})
+        if s: s.inc('errors')
+        return
+
+    candidates = [file_path]
+    if s:
+        s.inc('scanned')
+        s.inc('hashed')
+
+    parent = os.path.dirname(file_path)
+    for root, _, files in os.walk(parent):
+        for candidate_name in files:
+            candidate = os.path.abspath(os.path.join(root, candidate_name))
+            if candidate == file_path:
+                continue
+            candidate_ext = os.path.splitext(candidate_name)[1].lower()
+            if candidate_ext not in MEDIA_EXTENSIONS:
+                continue
+            if s: s.inc('scanned')
+            try:
+                candidate_hash = calculate_file_hash(candidate)
+                if s: s.inc('hashed')
+            except Exception as exc:
+                logging.error("Failed to hash file: %s", exc, extra={'target': candidate_name})
+                if s: s.inc('errors')
+                continue
+            if candidate_hash == anchor_hash:
+                candidates.append(candidate)
+                if verbose:
+                    logging.debug("Match by hash: %s", candidate, extra={'target': candidate_name})
+
+    if len(candidates) <= 1:
+        if s: s.set('largest_set', 1)
+        logging.info("No duplicates found for this file.", extra={'target': name})
+        return
+
+    if s:
+        s.inc('duplicate_sets')
+        s.set('largest_set', len(candidates))
+    keep = prioritize_file(candidates, mode=mode, verbose=verbose)
+    if keep == file_path:
+        logging.info(
+            "Selected file is the preferred copy; other files were left unchanged.",
+            extra={'target': name},
+        )
+        return
+
+    try:
+        size = os.path.getsize(file_path)
+    except OSError:
+        size = 0
+    if dry_run:
+        logging.info("Would delete duplicate (kept %s)", os.path.basename(keep), extra={'target': name})
+        return
+    try:
+        os.remove(file_path)
+        if s:
+            s.inc('deleted')
+            s.add_bytes('reclaimed_bytes', size)
+        logging.info("Deleted duplicate (kept %s)", os.path.basename(keep), extra={'target': name})
+    except Exception as exc:
+        logging.error("Failed to delete duplicate: %s", exc, extra={'target': name})
+        if s: s.inc('errors')
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Deletes duplicate media files based on content hash, keeping a single representative per group.",
+        description="Removes duplicate media. A file target can remove only that file; a folder target deduplicates its full tree.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')
-    parser.add_argument('-f', '--folder', type=str, required=True, help='Path to the folder to process')
+    parser.add_argument('target', help='Media file or folder tree to check')
     parser.add_argument(
         '--mode',
         type=str,
@@ -132,20 +209,22 @@ def main():
     parser.add_argument('--verbose', action='store_true', help='Enable verbose output')
     args = parser.parse_args()
 
-    logging.getLogger().setLevel(logging.DEBUG if args.verbose else logging.INFO)
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
 
-    folder_path = args.folder
-    if not os.path.isdir(folder_path):
-        logging.error("The specified path is not a valid directory", extra={'target': os.path.basename(folder_path)})
-        sys.exit(1)
+    logging.getLogger().setLevel(logging.DEBUG if args.verbose else logging.INFO)
 
     s = RunSummary()
     s.set('mode', args.mode)
     s.set('dry_run', bool(args.dry_run))
 
-    logging.info("Processing folder", extra={'target': os.path.basename(folder_path)})
-    process_folder(folder_path, mode=args.mode, dry_run=args.dry_run, verbose=args.verbose, summary=s)
-    logging.info("Processing complete.", extra={'target': os.path.basename(folder_path)})
+    logging.info("Processing %s", target_kind, extra={'target': os.path.basename(target)})
+    if target_kind == 'file':
+        process_file(target, mode=args.mode, dry_run=args.dry_run, verbose=args.verbose, summary=s)
+    else:
+        process_folder(target, mode=args.mode, dry_run=args.dry_run, verbose=args.verbose, summary=s)
 
     # end-of-run summary
     scanned = s['scanned'] or 0
@@ -161,6 +240,7 @@ def main():
     line3 = f"Mode: {s['mode']}. Dry-run: {'yes' if s['dry_run'] else 'no'}. Errors: {errors}."
 
     s.emit_lines([line1, line2, line3], json_extra={
+        'target_mode': target_kind,
         'scanned': scanned,
         'hashed': hashed,
         'duplicate_sets': dup_sets,

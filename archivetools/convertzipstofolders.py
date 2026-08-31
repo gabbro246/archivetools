@@ -3,7 +3,7 @@ import shutil
 import argparse
 import pyzipper
 import logging
-from archivetools import __version__, calculate_file_hash, RunSummary, prompt_password
+from archivetools import __version__, calculate_file_hash, RunSummary, prompt_password, resolve_target, UNSUPPORTED_FILE_MESSAGE
 
 
 def verify_unzipped_contents(zip_file_path, extracted_folder_path, password=None, verbose=False):
@@ -94,8 +94,15 @@ def extract_zip(zip_file_path, target_folder, password=None, verbose=False, summ
         return False
 
 
-def unzip_and_verify(args):
-    directory = args.folder
+def unzip_and_verify(args, target_kind, target):
+    if os.path.isdir(target):
+        target_kind = 'folder'
+    elif os.path.isfile(target) and target.lower().endswith('.zip'):
+        target_kind = 'file'
+    else:
+        raise ValueError(UNSUPPORTED_FILE_MESSAGE)
+
+    directory = os.path.dirname(target) if target_kind == 'file' else target
     verbose = args.verbose
 
     # Summary tracker
@@ -106,8 +113,12 @@ def unzip_and_verify(args):
         provided_password = str(args.aes256)
     s.set('aes256', bool(args.aes256))
 
-    # process .zip files in the given directory (non-recursive)
-    zip_files = [f for f in os.listdir(directory) if f.lower().endswith(".zip")]
+    if target_kind == 'file':
+        zip_files = [os.path.basename(target)]
+    else:
+        zip_files = [
+            name for name in os.listdir(directory) if name.lower().endswith(".zip")
+        ]
     total = len(zip_files)
 
     for zip_file in zip_files:
@@ -140,6 +151,7 @@ def unzip_and_verify(args):
             if pw:
                 s.inc('password_prompts')
                 ok = extract_zip(zip_path, target_folder, password=pw, verbose=verbose, summary=s)
+                password = pw
                 if not ok:
                     s.inc('password_failures')
 
@@ -164,14 +176,16 @@ def unzip_and_verify(args):
 
         s.inc('verified_ok')
 
-        # 3) delete zip on success
-        try:
-            os.remove(zip_path)
-            s.inc('zips_deleted')
-            logging.info("Verification OK — deleted original zip.", extra={'target': zip_file})
-        except Exception as e:
-            logging.error("Failed to delete zip after verification: %s", e, extra={'target': zip_file})
-            s.inc('errors')
+        if target_kind == 'folder':
+            try:
+                os.remove(zip_path)
+                s.inc('zips_deleted')
+                logging.info("Verification OK — deleted original zip.", extra={'target': zip_file})
+            except Exception as e:
+                logging.error("Failed to delete zip after verification: %s", e, extra={'target': zip_file})
+                s.inc('errors')
+        else:
+            logging.info("Verification OK — kept selected zip file.", extra={'target': zip_file})
 
     # Emit end-of-run summary
     zips_scanned = s['zips_scanned'] or 0
@@ -187,10 +201,11 @@ def unzip_and_verify(args):
     pfails = s['password_failures'] or 0
 
     line1 = f"Extracted {extracted}/{total} zips ({skipped} skipped: folder existed). {files_extracted} files unpacked in {s.duration_hms}."
-    line2 = f"Verification OK for {verified_ok} archives — deleted {zips_deleted} zip files. AES-256: {'yes' if s['aes256'] else 'no'}."
+    line2 = f"Verification OK for {verified_ok} archives — deleted {zips_deleted} batch zip files. AES-256: {'yes' if s['aes256'] else 'no'}."
     line3 = f"Failures — extract: {extract_failures}, verify: {verify_failures}, other errors: {errors}. Password prompts: {prompts}, failures: {pfails}."
 
     s.emit_lines([line1, line2, line3], json_extra={
+        'target_mode': target_kind,
         'zips_total': total,
         'zips_scanned': zips_scanned,
         'extracted': extracted,
@@ -210,11 +225,11 @@ def unzip_and_verify(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Converts ZIP archives in a folder into extracted folders. Verifies integrity and deletes ZIP on success.",
+        description="Extracts one selected ZIP or all ZIP files directly inside a folder, then verifies the result.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')
-    parser.add_argument('-f', '--folder', type=str, required=True, help='Path to the folder to process')
+    parser.add_argument('target', help='ZIP file or folder containing ZIP files')
     parser.add_argument(
         '--aes256',
         nargs='?',
@@ -224,8 +239,15 @@ def main():
     parser.add_argument('--verbose', action='store_true', help='Enable verbose output')
     args = parser.parse_args()
 
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if target_kind == 'file' and not target.lower().endswith('.zip'):
+        parser.error(UNSUPPORTED_FILE_MESSAGE)
+
     logging.getLogger().setLevel(logging.DEBUG if args.verbose else logging.INFO)
-    unzip_and_verify(args)
+    unzip_and_verify(args, target_kind, target)
 
 
 if __name__ == "__main__":

@@ -12,9 +12,11 @@ from archivetools import (
     select_date,
     SIDECAR_EXTENSIONS,
     MEDIA_EXTENSIONS,
+    UNSUPPORTED_FILE_MESSAGE,
     MONTH_NAMES,
     WEEK_PREFIX,
     RunSummary,  # <— added
+    resolve_target,
 )
 
 def move_sidecar_files(file_path, target_folder, verbose=False):
@@ -47,10 +49,16 @@ def generate_unique_filename(target_path):
     return candidate
 
 def organize_files(target_dir, mode, rename_files, midnight_shift, get_folder_name_func, verbose=False, summary=None):  # <— summary
+    file_target = os.path.isfile(target_dir)
+    if file_target:
+        file_names = [os.path.basename(target_dir)]
+        target_dir = os.path.dirname(target_dir)
+    else:
+        file_names = os.listdir(target_dir)
     if verbose:
         logging.debug(f"Organizing files in {target_dir} with mode={mode}", extra={'target': os.path.basename(target_dir)})
 
-    for file_name in os.listdir(target_dir):
+    for file_name in file_names:
         file_path = os.path.join(target_dir, file_name)
         file_extension = os.path.splitext(file_name)[1].lower()
         if os.path.isfile(file_path) and file_extension in MEDIA_EXTENSIONS:
@@ -107,6 +115,8 @@ def organize_files(target_dir, mode, rename_files, midnight_shift, get_folder_na
                 except FileNotFoundError:
                     logging.error("File could not be moved. File not found.", extra={'target': os.path.basename(file_name)})
                     if summary: summary.inc('errors')  # <— added
+        elif file_target:
+            logging.warning(UNSUPPORTED_FILE_MESSAGE, extra={'target': file_name})
 
     if verbose:
         logging.debug(f"Finished organizing files in {target_dir}", extra={'target': os.path.basename(target_dir)})
@@ -134,11 +144,11 @@ def organize_files_by_year(target_dir, mode, rename_files, midnight_shift, verbo
 
 def main():
     parser = argparse.ArgumentParser(
-        description=("Organizes media files into subfolders by date (day/week/month/year) using EXIF/ffprobe/sidecar/filename/folder metadata. Automatically moves matching sidecar files."),
+        description=("Organizes one media file or all media files directly inside a folder by date. Matching sidecars move with their media file."),
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument("-v", "--version", action="version", version=f"ArchiveTools {__version__}")
-    parser.add_argument("-f", "--folder", type=str, required=True, help="Path to the folder to process")
+    parser.add_argument("target", help="Media file or folder to organize")
     parser.add_argument("--rename", action="store_true", help="Rename files on name conflict instead of skipping")
 
     group = parser.add_mutually_exclusive_group(required=True)
@@ -165,9 +175,14 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
 
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+
     logging.getLogger().setLevel(logging.DEBUG if args.verbose else logging.INFO)
 
-    target_dir = args.folder
+    target_dir = target
     rename_files = args.rename
     mode = args.mode
     midnight_shift = args.midnight_shift
@@ -218,6 +233,7 @@ def main():
     if src_line: lines.append(src_line)
     lines.append(f"Renames: {renamed}. Mode: {s['mode']}. Midnight-shift: {s['midnight_shift_h']}h.")
     s.emit_lines(lines, json_extra={
+        'target_mode': target_kind,
         'found': found, 'moved': moved, 'skipped_no_date': skipped_no_date, 'skipped_conflict': skipped_conflict,
         'folders_created': folders_created, 'renamed': renamed, 'granularity': s['granularity'],
         'mode': s['mode'], 'midnight_shift_h': s['midnight_shift_h'], 'sources': source_counts

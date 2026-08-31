@@ -2,7 +2,7 @@ import os
 import argparse
 import logging
 import shutil
-from archivetools import __version__, SIDECAR_EXTENSIONS, JUNK_FILENAMES, JUNK_PREFIXES, RunSummary
+from archivetools import __version__, SIDECAR_EXTENSIONS, JUNK_FILENAMES, JUNK_PREFIXES, RunSummary, resolve_target
 
 def is_empty_file(path):
     return os.path.getsize(path) == 0
@@ -116,15 +116,53 @@ def cleanup_files(folder, verbose=False, summary=None):
             extra={'target': os.path.basename(folder)}
         )
 
+def cleanup_file(file_path, verbose=False, summary=None):
+    """Evaluate only the named file for the same cleanup rules."""
+    s = summary
+    name = os.path.basename(file_path)
+    ext = os.path.splitext(name)[1].lower()
+
+    if ext in SIDECAR_EXTENSIONS and is_empty_file(file_path):
+        kind = 'empty_sidecars_removed'
+        message = "Deleted empty sidecar file."
+    elif is_junk_file(name):
+        kind = 'junk_files_removed'
+        message = "Deleted junk file."
+    else:
+        if verbose:
+            logging.debug("No cleanup action for file.", extra={'target': name})
+        logging.info("No cleanup needed for this file.", extra={'target': name})
+        return
+
+    try:
+        size = os.path.getsize(file_path)
+        if verbose:
+            logging.debug(f"Deleting file: {file_path}", extra={'target': name})
+        os.remove(file_path)
+        if s:
+            s.inc('files_removed')
+            s.inc(kind)
+            s.add_bytes('freed_bytes', size)
+        logging.info(message, extra={'target': name})
+    except Exception as e:
+        logging.error(f"Error deleting file: {e}", extra={'target': name})
+        if s:
+            s.inc('errors')
+
 def main():
     parser = argparse.ArgumentParser(
-        description="Deletes all empty sidecar files, unnecessary junk files/folders (like .DS_Store, desktop.ini, NCFLsDat, AppleDouble, __MACOSX, etc.), and all empty folders in the target folder and its subfolders. Extensions and names are defined in _atcore.py.",
+        description="Cleans one file or recursively cleans a folder. Deletes empty sidecars, junk files/folders, and empty folders.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')
-    parser.add_argument('-f', '--folder', required=True, help='Path to the folder to process')
+    parser.add_argument('target', help='File or folder to clean')
     parser.add_argument('--verbose', action='store_true', help='Enable verbose output')
     args = parser.parse_args()
+
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.verbose:
         logging.getLogger().setLevel(logging.DEBUG)
@@ -134,7 +172,10 @@ def main():
     # Summary tracker
     s = RunSummary()
 
-    cleanup_files(args.folder, verbose=args.verbose, summary=s)
+    if target_kind == 'file':
+        cleanup_file(target, verbose=args.verbose, summary=s)
+    else:
+        cleanup_files(target, verbose=args.verbose, summary=s)
 
     # Emit end-of-run summary
     files_removed = s['files_removed'] or 0
@@ -155,6 +196,7 @@ def main():
     line2 = f"Freed {freed_h}. Errors: {errors}."
 
     s.emit_lines([line1, line2], json_extra={
+        'target_mode': target_kind,
         'files_removed': files_removed,
         'junk_files_removed': junk_files_removed,
         'empty_sidecars_removed': empty_sidecars_removed,

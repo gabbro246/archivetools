@@ -3,7 +3,7 @@ import shutil
 import argparse
 import pyzipper
 import logging
-from archivetools import __version__, calculate_file_hash, prompt_password, RunSummary
+from archivetools import __version__, calculate_file_hash, prompt_password, RunSummary, resolve_target, UNSUPPORTED_FILE_MESSAGE
 
 
 def verify_zipped_contents(folder_path, zip_file_path, password=None, verbose=False):
@@ -17,20 +17,26 @@ def verify_zipped_contents(folder_path, zip_file_path, password=None, verbose=Fa
             extra={'target': os.path.basename(zip_file_path)},
         )
 
-    # Map relative path -> sha256 from source folder
+    if not os.path.isdir(folder_path):
+        logging.error(
+            "Source is not a folder.",
+            extra={'target': os.path.basename(folder_path)},
+        )
+        return False
+
     expected = {}
-    for root, _, files in os.walk(folder_path):
-        for name in files:
-            fpath = os.path.join(root, name)
-            rel = os.path.relpath(fpath, folder_path).replace("\\", "/")
-            try:
+    try:
+        for root, _, files in os.walk(folder_path):
+            for name in files:
+                fpath = os.path.join(root, name)
+                rel = os.path.relpath(fpath, folder_path).replace("\\", "/")
                 expected[rel] = calculate_file_hash(fpath)
-            except Exception as e:
-                logging.error(
-                    f"Failed to hash source file during verification: {e}",
-                    extra={'target': name},
-                )
-                return False
+    except Exception as e:
+        logging.error(
+            f"Failed to hash source file during verification: {e}",
+            extra={'target': os.path.basename(folder_path)},
+        )
+        return False
 
     try:
         with pyzipper.AESZipFile(zip_file_path, 'r') as zipf:
@@ -90,6 +96,12 @@ def zip_folder(folder_path, zip_file_path, password=None, verbose=False, summary
     Create AES-256 zip (optional) for folder_path at zip_file_path.
     """
     s = summary
+    if not os.path.isdir(folder_path):
+        logging.error("Source is not a folder.", extra={'target': os.path.basename(folder_path)})
+        if s:
+            s.inc('errors')
+        return False
+
     os.makedirs(os.path.dirname(zip_file_path), exist_ok=True)
     try:
         with pyzipper.AESZipFile(
@@ -101,27 +113,30 @@ def zip_folder(folder_path, zip_file_path, password=None, verbose=False, summary
             if password:
                 zipf.setencryption(pyzipper.WZ_AES, nbits=256)
                 zipf.setpassword(password.encode())
+            source_files = []
             for root, _, files in os.walk(folder_path):
                 for name in files:
                     src = os.path.join(root, name)
                     arcname = os.path.relpath(src, folder_path).replace("\\", "/")
-                    if verbose:
-                        logging.debug(
-                            f"Adding to zip: {arcname}",
-                            extra={'target': os.path.basename(zip_file_path)},
-                        )
-                    try:
-                        zipf.write(src, arcname)
-                        if s:
-                            s.inc('files_archived')
-                            try:
-                                s.add_bytes('bytes_in', os.path.getsize(src))
-                            except OSError:
-                                pass
-                    except Exception as e:
-                        logging.error(f"Failed to add to zip: {e}", extra={'target': name})
-                        if s:
-                            s.inc('errors')
+                    source_files.append((src, arcname))
+            for src, arcname in source_files:
+                if verbose:
+                    logging.debug(
+                        f"Adding to zip: {arcname}",
+                        extra={'target': os.path.basename(zip_file_path)},
+                    )
+                try:
+                    zipf.write(src, arcname)
+                    if s:
+                        s.inc('files_archived')
+                        try:
+                            s.add_bytes('bytes_in', os.path.getsize(src))
+                        except OSError:
+                            pass
+                except Exception as e:
+                    logging.error(f"Failed to add to zip: {e}", extra={'target': os.path.basename(src)})
+                    if s:
+                        s.inc('errors')
         # bytes of zip
         try:
             if s:
@@ -147,9 +162,26 @@ def zip_folder(folder_path, zip_file_path, password=None, verbose=False, summary
         return False
 
 
-def zip_and_verify(args):
-    directory = args.folder
+def zip_and_verify(args, target):
     verbose = args.verbose
+
+    if not os.path.isdir(target):
+        raise ValueError(UNSUPPORTED_FILE_MESSAGE)
+
+    single_folder = getattr(args, 'single', False)
+    if single_folder:
+        operation_mode = 'single_folder'
+        directory = os.path.dirname(target)
+        sources = [target]
+    else:
+        operation_mode = 'batch'
+        directory = target
+        sources = [
+            os.path.join(directory, name)
+            for name in os.listdir(directory)
+            if os.path.isdir(os.path.join(directory, name))
+        ]
+    total = len(sources)
 
     # Determine password behavior
     password = None
@@ -170,31 +202,22 @@ def zip_and_verify(args):
     s = RunSummary()
     s.set('aes256', bool(password))
 
-    # iterate subfolders of the given directory
-    entries = [d for d in os.listdir(directory)]
-    folders = [
-        os.path.join(directory, d)
-        for d in entries
-        if os.path.isdir(os.path.join(directory, d))
-    ]
-    total = len(folders)
-
-    for folder_path in folders:
-        folder_name = os.path.basename(folder_path)
+    for source_path in sources:
+        source_name = os.path.basename(source_path)
         if verbose:
             logging.debug(
-                f"Processing folder: {folder_name}",
-                extra={'target': folder_name},
+                f"Processing folder: {source_name}",
+                extra={'target': source_name},
             )
-        zip_file_path = os.path.join(directory, f"{folder_name}.zip")
-        s.inc('folders_scanned')
+        zip_file_path = os.path.join(directory, f"{source_name}.zip")
+        s.inc('sources_scanned')
 
         if os.path.exists(zip_file_path):
             logging.info("Zip already exists. Skipping.", extra={'target': os.path.basename(zip_file_path)})
             s.inc('skipped_exists')
             continue
 
-        ok_zip = zip_folder(folder_path, zip_file_path, password=password, verbose=verbose, summary=s)
+        ok_zip = zip_folder(source_path, zip_file_path, password=password, verbose=verbose, summary=s)
         if not ok_zip:
             s.inc('zip_failures')
             continue
@@ -207,19 +230,19 @@ def zip_and_verify(args):
             )
 
         # verify
-        verified = verify_zipped_contents(folder_path, zip_file_path, password=password, verbose=verbose)
+        verified = verify_zipped_contents(source_path, zip_file_path, password=password, verbose=verbose)
         if verified:
             s.inc('verified_ok')
             try:
-                shutil.rmtree(folder_path)
+                shutil.rmtree(source_path)
                 s.inc('sources_deleted')
-                logging.info("Verification OK — deleted source folder.", extra={'target': folder_name})
+                logging.info("Verification OK — deleted source folder.", extra={'target': source_name})
             except Exception as e:
-                logging.error(f"Failed to delete source folder after verify: {e}", extra={'target': folder_name})
+                logging.error(f"Failed to delete source folder after verify: {e}", extra={'target': source_name})
                 s.inc('errors')
         else:
             s.inc('verify_failures')
-            logging.warning("Verification failed — keeping source folder and zip for inspection.", extra={'target': folder_name})
+            logging.warning("Verification failed — keeping source and zip for inspection.", extra={'target': source_name})
 
     # emit end-of-run summary
     zipped = s['zipped'] or 0
@@ -234,7 +257,8 @@ def zip_and_verify(args):
     bytes_zip = s['bytes_zip'] or 0
     saved_pct = int(round(100.0 * (bytes_in - bytes_zip) / bytes_in)) if bytes_in else 0
 
-    line1 = f"Zipped {zipped}/{total} folders ({skipped} skipped: zip existed). {files_archived} files archived in {s.duration_hms}."
+    item_label = "folder" if operation_mode == 'single_folder' else "folders"
+    line1 = f"Zipped {zipped}/{total} {item_label} ({skipped} skipped: zip existed). {files_archived} files archived in {s.duration_hms}."
     line2 = f"Verification OK for {verified_ok} archives — deleted {sources_deleted} source folders. AES-256: {'enabled' if s['aes256'] else 'disabled'}."
     line3 = f"Size {s.hbytes('bytes_in')} → {s.hbytes('bytes_zip')} ({saved_pct}% saved). Failures: {verify_fail + errors}."
 
@@ -243,6 +267,7 @@ def zip_and_verify(args):
         json_extra={
             'folders_total': total,
             'zipped': zipped,
+            'target_mode': operation_mode,
             'skipped_exists': skipped,
             'files_archived': files_archived,
             'verified_ok': verified_ok,
@@ -259,11 +284,17 @@ def zip_and_verify(args):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Converts each subfolder into a ZIP archive (optional AES-256). Verifies archive integrity and deletes source folder on success.",
+        description="Creates a verified ZIP from a folder with --single, or from every immediate subfolder by default.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')
-    parser.add_argument('-f', '--folder', type=str, required=True, help='Path to the folder to process')
+    parser.add_argument('target', help='Folder to archive or folder containing subfolders to archive')
+    parser.add_argument(
+        '-s',
+        '--single',
+        action='store_true',
+        help='Archive the target folder itself instead of each immediate subfolder',
+    )
     parser.add_argument(
         '--aes256',
         nargs='?',
@@ -273,9 +304,16 @@ def main():
     parser.add_argument('--verbose', action='store_true', help='Enable verbose output')
     args = parser.parse_args()
 
+    try:
+        target_kind, target = resolve_target(args.target)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if target_kind != 'folder':
+        parser.error(UNSUPPORTED_FILE_MESSAGE)
+
     logging.getLogger().setLevel(logging.DEBUG if args.verbose else logging.INFO)
 
-    zip_and_verify(args)
+    zip_and_verify(args, target)
 
 
 if __name__ == "__main__":

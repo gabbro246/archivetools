@@ -93,6 +93,7 @@ OTHER_EXTENSIONS = ['.gpx', '.kmz', '.kml']
 JUNK_FILENAMES = ["desktop.ini", ".DS_Store", "Thumbs.db", ".Spotlight-V100", ".Trashes", "__MACOSX"]
 JUNK_PREFIXES = ["._"]
 MEDIA_EXTENSIONS = list(set(IMAGE_EXTENSIONS + VIDEO_EXTENSIONS + OTHER_EXTENSIONS))
+UNSUPPORTED_FILE_MESSAGE = "Selected file is not supported by this command."
 MONTH_NAMES = {1: 'Januar', 2: 'Februar', 3: 'März', 4: 'April', 5: 'Mai', 6: 'Juni', 7: 'Juli', 8: 'August', 9: 'September', 10: 'Oktober', 11: 'November', 12: 'Dezember'}
 WEEK_PREFIX = "KW"
 
@@ -358,6 +359,21 @@ def calculate_file_hash(file_path):
         logging.error(f"Permission error while accessing: {e}", extra={'target': os.path.basename(file_path)})
         raise
     return hash_sha256.hexdigest()
+
+
+def resolve_target(target):
+    """Return ("file" | "folder", absolute_path) for an existing target."""
+    if not target:
+        raise ValueError("A target file or folder is required.")
+
+    path = os.path.abspath(os.path.expanduser(target))
+    if os.path.isfile(path):
+        return "file", path
+    if os.path.isdir(path):
+        return "folder", path
+    if os.path.exists(path):
+        raise ValueError(f"Target is not a regular file or folder: {path}")
+    raise ValueError(f"Target does not exist: {path}")
 
 # ========================================
 # summary helpers (end-of-run reporting)
