@@ -1,3 +1,8 @@
+## 4.0.1
+
+- Large, valid scans no longer print Pillow's advisory image-size warnings during corruption checks.
+- Media corruption checks now report files already in `CORRUPT` and `DAMAGED` folders without moving them again, while newly found problem files are still moved normally.
+
 ## 4.0.0
 
 - The required `-f/--folder` option has been removed from every command. Put the path directly after the command instead: use `command TARGET`, not `command --folder TARGET`.

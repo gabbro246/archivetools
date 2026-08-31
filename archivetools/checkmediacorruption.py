@@ -3,9 +3,10 @@ import logging
 import os
 import shutil
 import subprocess
+import threading
+import warnings
 import xml.etree.ElementTree as ElementTree
 import zipfile
-import threading
 from contextlib import contextmanager
 from enum import Enum
 
@@ -45,6 +46,7 @@ MOVE_FOLDERS = {
     ValidationStatus.READABLE_DAMAGED: "DAMAGED",
     ValidationStatus.CORRUPT: "CORRUPT",
 }
+MOVE_FOLDER_NAMES = frozenset(MOVE_FOLDERS.values())
 
 
 PILLOW_IMAGE_EXTENSIONS = {
@@ -97,15 +99,24 @@ def _pillow_truncated_images(enabled):
             ImageFile.LOAD_TRUNCATED_IMAGES = previous
 
 
+@contextmanager
+def _open_image(path):
+    """Open an image without printing Pillow's advisory large-image warning."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", Image.DecompressionBombWarning)
+        with Image.open(path) as img:
+            yield img
+
+
 def _verify_image(path):
     with _pillow_truncated_images(False):
-        with Image.open(path) as img:
+        with _open_image(path) as img:
             img.verify()
 
 
 def _decode_all_image_frames(path, allow_truncated=False):
     with _pillow_truncated_images(allow_truncated):
-        with Image.open(path) as img:
+        with _open_image(path) as img:
             frame_count = int(getattr(img, "n_frames", 1) or 1)
             if frame_count < 1:
                 raise OSError("image contains no decodable frames")
@@ -378,6 +389,17 @@ def _record_result(summary, status):
     summary.inc(status.value.lower())
 
 
+def _is_in_move_folder(path):
+    current = os.path.abspath(path)
+    while True:
+        if os.path.basename(current) in MOVE_FOLDER_NAMES:
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
 def _unique_move_destination(target_folder, filename):
     destination = os.path.join(target_folder, filename)
     if not os.path.lexists(destination):
@@ -468,19 +490,20 @@ def _log_folder_result(
 def check_media_files(target, verbose=False, summary=None, move=False):
     summary = summary or RunSummary()
     file_target = os.path.isfile(target)
+    moved_paths = set()
     if file_target:
         walks = [(os.path.dirname(target), [], [os.path.basename(target)])]
     else:
         walks = os.walk(target)
 
     for root, directories, files in walks:
-        if move:
-            directories[:] = [
-                directory for directory in directories
-                if directory not in MOVE_FOLDERS.values()
-            ]
+        files = [
+            name for name in files
+            if os.path.abspath(os.path.join(root, name)) not in moved_paths
+        ]
         if not files:
             continue
+        should_move_files = move and not _is_in_move_folder(root)
 
         summary.inc("folders_scanned")
         counts = {status: 0 for status in ValidationStatus}
@@ -504,7 +527,7 @@ def check_media_files(target, verbose=False, summary=None, move=False):
                 extension = os.path.splitext(name)[1].lower()
                 skipped_extensions.add(extension or "[no extension]")
             elif status is ValidationStatus.READABLE_DAMAGED:
-                if move:
+                if should_move_files:
                     destination, move_error = _move_flagged_file(file_path, status)
                     if move_error:
                         move_failed = True
@@ -512,11 +535,12 @@ def check_media_files(target, verbose=False, summary=None, move=False):
                         damaged_files.append(f"{name} — move failed: {move_error}")
                     else:
                         summary.inc("moved")
+                        moved_paths.add(os.path.abspath(destination))
                         damaged_files.append(_moved_file_detail(name, destination))
                 else:
                     damaged_files.append(name)
             elif status in (ValidationStatus.CORRUPT, ValidationStatus.ERROR):
-                if move and status is ValidationStatus.CORRUPT:
+                if should_move_files and status is ValidationStatus.CORRUPT:
                     destination, move_error = _move_flagged_file(file_path, status)
                     if move_error:
                         move_failed = True
@@ -524,6 +548,7 @@ def check_media_files(target, verbose=False, summary=None, move=False):
                         name = f"{name} — move failed: {move_error}"
                     else:
                         summary.inc("moved")
+                        moved_paths.add(os.path.abspath(destination))
                         name = _moved_file_detail(name, destination)
                 failed_files.append((status.value, name))
 

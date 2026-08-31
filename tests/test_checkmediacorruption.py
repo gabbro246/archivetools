@@ -1,6 +1,7 @@
 import subprocess
 import tempfile
 import unittest
+import warnings
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -58,6 +59,51 @@ class MediaValidationTests(unittest.TestCase):
 
         self.assertEqual(checker.ValidationStatus.CORRUPT, status)
         self.assertIn("broken image data", message)
+
+    def test_large_image_warning_is_suppressed(self):
+        path = self.make_file("large-scan.jpg")
+        image = mock.MagicMock()
+        image.n_frames = 1
+        context = mock.MagicMock()
+        context.__enter__.return_value = image
+
+        def open_with_warning(_path):
+            warnings.warn(
+                "image exceeds Pillow's advisory pixel limit",
+                checker.Image.DecompressionBombWarning,
+            )
+            return context
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            with mock.patch.object(
+                checker.Image,
+                "open",
+                side_effect=open_with_warning,
+            ):
+                status, message = checker.check_image_file(path)
+
+        self.assertEqual(checker.ValidationStatus.OK, status)
+        self.assertEqual("", message)
+        self.assertFalse(
+            any(
+                issubclass(warning.category, checker.Image.DecompressionBombWarning)
+                for warning in caught
+            )
+        )
+
+    def test_decompression_bomb_error_remains_an_error(self):
+        path = self.make_file("too-large.jpg")
+
+        with mock.patch.object(
+            checker.Image,
+            "open",
+            side_effect=checker.Image.DecompressionBombError("image is too large"),
+        ):
+            status, message = checker.check_image_file(path)
+
+        self.assertEqual(checker.ValidationStatus.ERROR, status)
+        self.assertIn("image is too large", message)
 
     def test_recoverable_truncated_jpeg_is_readable_damaged(self):
         path = self.make_file("photo.jpg")
@@ -420,26 +466,82 @@ class MediaValidationTests(unittest.TestCase):
 
         self.assertEqual(b"existing", (corrupt_folder / "bad.jpg").read_bytes())
         self.assertEqual(b"new", (corrupt_folder / "bad_1.jpg").read_bytes())
+        details = [
+            detail
+            for call in folder_log.call_args_list
+            for detail in call.kwargs["extra"]["details"]
+        ]
         self.assertIn(
             (checker.logging.ERROR, "CORRUPT: bad.jpg moved to CORRUPT/bad_1.jpg"),
-            folder_log.call_args.kwargs["extra"]["details"],
+            details,
         )
+        self.assertFalse((corrupt_folder / "CORRUPT").exists())
 
-    def test_move_skips_existing_quarantine_folders(self):
+    def test_move_reports_existing_quarantine_files_and_moves_new_files(self):
         for folder_name in ("CORRUPT", "DAMAGED"):
             quarantine = self.folder / folder_name
             quarantine.mkdir()
             (quarantine / "old.jpg").write_bytes(b"old")
-        self.make_file("good.jpg")
+        self.make_file("new-bad.jpg")
+        summary = RunSummary()
+
+        def validate(path):
+            if Path(path).parent.name == "DAMAGED":
+                return checker.ValidationStatus.READABLE_DAMAGED, "damaged"
+            return checker.ValidationStatus.CORRUPT, "broken"
 
         with mock.patch.object(
             checker,
             "validate_media_file",
-            return_value=(checker.ValidationStatus.OK, ""),
+            side_effect=validate,
         ) as validator:
-            checker.check_media_files(str(self.folder), move=True)
+            with mock.patch.object(checker.logging, "log") as folder_log:
+                checker.check_media_files(str(self.folder), summary=summary, move=True)
 
-        validator.assert_called_once_with(str(self.folder / "good.jpg"))
+        self.assertEqual(
+            {
+                str(self.folder / "new-bad.jpg"),
+                str(self.folder / "CORRUPT" / "old.jpg"),
+                str(self.folder / "DAMAGED" / "old.jpg"),
+            },
+            {call.args[0] for call in validator.call_args_list},
+        )
+        self.assertTrue((self.folder / "CORRUPT" / "new-bad.jpg").is_file())
+        self.assertEqual(b"old", (self.folder / "CORRUPT" / "old.jpg").read_bytes())
+        self.assertEqual(b"old", (self.folder / "DAMAGED" / "old.jpg").read_bytes())
+        self.assertFalse((self.folder / "CORRUPT" / "CORRUPT").exists())
+        self.assertFalse((self.folder / "DAMAGED" / "CORRUPT").exists())
+        self.assertEqual(3, summary["scanned"])
+        self.assertEqual(1, summary["moved"])
+        details = [
+            detail
+            for call in folder_log.call_args_list
+            for detail in call.kwargs["extra"]["details"]
+        ]
+        self.assertIn((checker.logging.ERROR, "CORRUPT: old.jpg"), details)
+        self.assertIn((checker.logging.WARNING, "DAMAGED: old.jpg"), details)
+
+    def test_move_does_not_nest_when_quarantine_folder_is_the_target(self):
+        corrupt_folder = self.folder / "CORRUPT"
+        corrupt_folder.mkdir()
+        old_file = corrupt_folder / "old.jpg"
+        old_file.write_bytes(b"old")
+
+        with mock.patch.object(
+            checker,
+            "validate_media_file",
+            return_value=(checker.ValidationStatus.CORRUPT, "broken"),
+        ) as validator:
+            with mock.patch.object(checker.logging, "log") as folder_log:
+                checker.check_media_files(str(corrupt_folder), move=True)
+
+        validator.assert_called_once_with(str(old_file))
+        self.assertIn(
+            (checker.logging.ERROR, "CORRUPT: old.jpg"),
+            folder_log.call_args.kwargs["extra"]["details"],
+        )
+        self.assertEqual(b"old", old_file.read_bytes())
+        self.assertFalse((corrupt_folder / "CORRUPT").exists())
 
     def test_every_media_extension_has_an_explicit_route(self):
         routed = (
