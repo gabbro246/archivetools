@@ -65,10 +65,10 @@ setdates TARGET [--mode mode] [--force] [--dry-run] [--verbose]
 
 ### Clean up Junk Files and Empty Folders
 
-For a file target, this script removes that file only if it is junk or an empty sidecar. For a folder target, it recursively removes junk files/folders, empty sidecars, and empty folders.
+For a file target, this script removes that file only if it is junk or an empty sidecar. For a folder target, it recursively removes junk files/folders, empty sidecars, and empty folders. Files whose names start with `._` are removed only when their contents identify them as AppleDouble metadata. Use `--dry-run` to preview every removal without changing anything.
 
 ```bash
-cleanup TARGET [--verbose]
+cleanup TARGET [--dry-run] [--verbose]
 ```
 
 ### Check Media Files for Corruption

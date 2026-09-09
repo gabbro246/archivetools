@@ -1,3 +1,10 @@
+## 4.0.2
+
+- RapidRAW .rrdata and .rrexif sidecars now stay with their photos when files are organized or dated.
+- Cleanup now recognizes empty RapidRAW sidecars.
+- Cleanup now removes genuine Mac metadata files while keeping normal files that happen to start with `._`.
+- Added a cleanup dry run so removals can be previewed safely.
+
 ## 4.0.1
 
 - Large, valid scans no longer print Pillow's advisory image-size warnings during corruption checks.

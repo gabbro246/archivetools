@@ -23,8 +23,11 @@ def set_file_timestamp(file_path, selected_date, dry_run=False, verbose=False):
 def set_sidecar_timestamps(file_path, selected_date, dry_run=False, verbose=False):
     base_path, _ = os.path.splitext(file_path)
     updated = False
-    for ext in SIDECAR_EXTENSIONS:
-        sidecar_path = f"{base_path}{ext}"
+    for sidecar_path in [
+        path
+        for ext in SIDECAR_EXTENSIONS
+        for path in (f"{base_path}{ext}", f"{file_path}{ext}")
+    ]:
         if os.path.exists(sidecar_path):
             if verbose:
                 logging.debug(f"{'Would set' if dry_run else 'Setting'} sidecar timestamps for {sidecar_path} to {selected_date}", extra={'target': os.path.basename(sidecar_path)})
