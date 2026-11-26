@@ -176,16 +176,13 @@ def unzip_and_verify(args, target_kind, target):
 
         s.inc('verified_ok')
 
-        if target_kind == 'folder':
-            try:
-                os.remove(zip_path)
-                s.inc('zips_deleted')
-                logging.info("Verification OK — deleted original zip.", extra={'target': zip_file})
-            except Exception as e:
-                logging.error("Failed to delete zip after verification: %s", e, extra={'target': zip_file})
-                s.inc('errors')
-        else:
-            logging.info("Verification OK — kept selected zip file.", extra={'target': zip_file})
+        try:
+            os.remove(zip_path)
+            s.inc('zips_deleted')
+            logging.info("Verification OK — deleted original zip.", extra={'target': zip_file})
+        except Exception as e:
+            logging.error("Failed to delete zip after verification: %s", e, extra={'target': zip_file})
+            s.inc('errors')
 
     # Emit end-of-run summary
     zips_scanned = s['zips_scanned'] or 0
@@ -201,7 +198,7 @@ def unzip_and_verify(args, target_kind, target):
     pfails = s['password_failures'] or 0
 
     line1 = f"Extracted {extracted}/{total} zips ({skipped} skipped: folder existed). {files_extracted} files unpacked in {s.duration_hms}."
-    line2 = f"Verification OK for {verified_ok} archives — deleted {zips_deleted} batch zip files. AES-256: {'yes' if s['aes256'] else 'no'}."
+    line2 = f"Verification OK for {verified_ok} archives — deleted {zips_deleted} original zip files. AES-256: {'yes' if s['aes256'] else 'no'}."
     line3 = f"Failures — extract: {extract_failures}, verify: {verify_failures}, other errors: {errors}. Password prompts: {prompts}, failures: {pfails}."
 
     s.emit_lines([line1, line2, line3], json_extra={

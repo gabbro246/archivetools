@@ -179,7 +179,8 @@ def zip_and_verify(args, target):
         sources = [
             os.path.join(directory, name)
             for name in os.listdir(directory)
-            if os.path.isdir(os.path.join(directory, name))
+            if not name.startswith('.')
+            and os.path.isdir(os.path.join(directory, name))
         ]
     total = len(sources)
 

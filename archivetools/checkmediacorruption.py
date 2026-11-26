@@ -16,7 +16,6 @@ from archivetools import (
     IMAGE_EXTENSIONS,
     MEDIA_EXTENSIONS,
     OTHER_EXTENSIONS,
-    UNSUPPORTED_FILE_MESSAGE,
     VIDEO_EXTENSIONS,
     RunSummary,
     resolve_target,
@@ -518,10 +517,6 @@ def check_media_files(target, verbose=False, summary=None, move=False):
             status, _ = validate_media_file(file_path)
             _record_result(summary, status)
             counts[status] += 1
-
-            if file_target and os.path.splitext(name)[1].lower() not in MEDIA_EXTENSIONS:
-                logging.warning(UNSUPPORTED_FILE_MESSAGE, extra={'target': name})
-                return summary
 
             if status is ValidationStatus.UNSUPPORTED:
                 extension = os.path.splitext(name)[1].lower()

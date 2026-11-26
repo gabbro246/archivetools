@@ -178,6 +178,44 @@ def cleanup_files(folder, verbose=False, summary=None, dry_run=False):
         )
 
 
+def remove_empty_parent_directories(file_path, verbose=False, summary=None, dry_run=False):
+    """Remove only the ancestor chain made empty by removing ``file_path``."""
+    s = summary
+    planned_child = os.path.abspath(file_path)
+    current = os.path.dirname(planned_child)
+
+    while current != os.path.dirname(current):
+        try:
+            entries = [os.path.join(current, entry) for entry in os.listdir(current)]
+            if dry_run:
+                entries = [entry for entry in entries if entry != planned_child]
+            if entries:
+                break
+
+            name = os.path.basename(current)
+            if verbose:
+                action = 'Would delete' if dry_run else 'Deleting'
+                logging.debug(
+                    f"{action} empty parent folder: {current}",
+                    extra={'target': name},
+                )
+            if not dry_run:
+                os.rmdir(current)
+            if s:
+                s.inc('folders_removed')
+                s.inc('empty_folders_removed')
+            action = 'Would delete' if dry_run else 'Deleted'
+            logging.info(f"{action} empty folder.", extra={'target': name})
+
+            planned_child = current
+            current = os.path.dirname(current)
+        except OSError as exc:
+            logging.error(f"Error deleting folder: {exc}", extra={'target': os.path.basename(current)})
+            if s:
+                s.inc('errors')
+            break
+
+
 def cleanup_file(file_path, verbose=False, summary=None, dry_run=False):
     """Evaluate only the named file for the same cleanup rules."""
     s = summary
@@ -209,6 +247,12 @@ def cleanup_file(file_path, verbose=False, summary=None, dry_run=False):
             s.add_bytes('freed_bytes', size)
         action = 'Would delete' if dry_run else 'Deleted'
         logging.info(f"{action} {description}.", extra={'target': name})
+        remove_empty_parent_directories(
+            file_path,
+            verbose=verbose,
+            summary=s,
+            dry_run=dry_run,
+        )
     except Exception as e:
         logging.error(f"Error deleting file: {e}", extra={'target': name})
         if s:

@@ -1,3 +1,11 @@
+## 4.0.3
+
+- Verified ZIP files are now removed whether one ZIP or a folder is selected.
+- Flattening or cleaning one file now removes source folders left empty by that action.
+- Duplicate cleanup now processes the selected file's full duplicate group, uses consistent tie-breaking, and always shows complete dry-run plans.
+- Media corruption checks now report unsupported files consistently in both target modes.
+- Folder-to-ZIP conversion now ignores hidden subfolders such as `.stfolder`.
+
 ## 4.0.2
 
 - RapidRAW .rrdata and .rrexif sidecars now stay with their photos when files are organized or dated.

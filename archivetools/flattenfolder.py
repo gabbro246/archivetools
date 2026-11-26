@@ -183,6 +183,24 @@ def flatten_file(file_path, rename_files, verbose=False, summary=None):
         shutil.move(file_path, destination)
         if s: s.inc("moved")
         logging.info("Moved file one level up to %s", target_folder, extra={"target": os.path.basename(destination)})
+
+        try:
+            if not os.listdir(source_folder):
+                if verbose:
+                    logging.debug(
+                        "Removing empty source folder: %s",
+                        source_folder,
+                        extra={"target": os.path.basename(source_folder)},
+                    )
+                os.rmdir(source_folder)
+                if s: s.inc("folders_removed")
+                logging.info(
+                    "Removed empty source folder",
+                    extra={"target": os.path.basename(source_folder)},
+                )
+        except OSError:
+            # The folder is not empty or cannot be removed.
+            pass
     except OSError as exc:
         logging.error("File could not be moved: %s", exc, extra={"target": name})
         if s: s.inc("errors")

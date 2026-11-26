@@ -66,6 +66,23 @@ class TargetInterfaceTests(unittest.TestCase):
             self.assertFalse(target.exists())
             self.assertTrue(sibling.exists())
 
+    def test_cleanup_file_removes_only_newly_empty_parent_directories(self):
+        from archivetools import cleanup
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            unrelated = root / "unrelated"
+            source.mkdir()
+            unrelated.mkdir()
+            target = source / "empty.txt"
+            target.write_bytes(b"")
+
+            cleanup.cleanup_file(str(target))
+
+            self.assertFalse(source.exists())
+            self.assertTrue(unrelated.exists())
+
     def test_flatten_file_moves_only_target_one_level_up(self):
         from archivetools import flattenfolder
 
@@ -80,6 +97,21 @@ class TargetInterfaceTests(unittest.TestCase):
             flattenfolder.flatten_file(str(target), rename_files=False)
             self.assertEqual(b"selected", (root / "selected.jpg").read_bytes())
             self.assertTrue(sibling.exists())
+
+    def test_flatten_file_removes_emptied_source_folder(self):
+        from archivetools import flattenfolder
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            source.mkdir()
+            target = source / "selected.jpg"
+            target.write_bytes(b"selected")
+
+            flattenfolder.flatten_file(str(target), rename_files=False)
+
+            self.assertEqual(b"selected", (root / "selected.jpg").read_bytes())
+            self.assertFalse(source.exists())
 
     def test_organize_file_does_not_process_siblings(self):
         import datetime
@@ -100,7 +132,7 @@ class TargetInterfaceTests(unittest.TestCase):
             self.assertTrue((folder / "20240102" / "selected.jpg").exists())
             self.assertTrue(sibling.exists())
 
-    def test_duplicate_file_mode_can_delete_only_selected_file(self):
+    def test_duplicate_file_mode_deletes_every_nonpreferred_copy(self):
         from archivetools import deleteduplicates
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -116,7 +148,71 @@ class TargetInterfaceTests(unittest.TestCase):
                 deleteduplicates.process_file(str(target))
             self.assertFalse(target.exists())
             self.assertTrue(keeper.exists())
-            self.assertTrue(other.exists())
+            self.assertFalse(other.exists())
+
+    def test_duplicate_file_mode_tie_break_does_not_favor_selected_file(self):
+        import datetime
+        from archivetools import deleteduplicates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            preferred = folder / "a.jpg"
+            selected = folder / "b.jpg"
+            other = folder / "c.jpg"
+            for path in (preferred, selected, other):
+                path.write_bytes(b"identical")
+            tied_date = datetime.datetime(2024, 1, 2, 12, 0)
+
+            with (
+                mock.patch.object(
+                    deleteduplicates,
+                    "get_dates_from_file",
+                    return_value={"Modified": tied_date},
+                ),
+                mock.patch.object(
+                    deleteduplicates,
+                    "select_date",
+                    return_value=("Modified", tied_date),
+                ),
+            ):
+                deleteduplicates.process_file(str(selected))
+
+            self.assertTrue(preferred.exists())
+            self.assertFalse(selected.exists())
+            self.assertFalse(other.exists())
+
+    def test_duplicate_dry_run_reports_same_plan_for_file_and_folder_targets(self):
+        from archivetools import deleteduplicates
+
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            selected = folder / "selected.jpg"
+            keeper = folder / "keeper.jpg"
+            other = folder / "other.jpg"
+            for path in (selected, keeper, other):
+                path.write_bytes(b"identical")
+
+            with mock.patch.object(
+                deleteduplicates, "prioritize_file", return_value=str(keeper)
+            ):
+                with self.assertLogs(level="INFO") as folder_logs:
+                    deleteduplicates.process_folder(str(folder), dry_run=True)
+                with self.assertLogs(level="INFO") as file_logs:
+                    deleteduplicates.process_file(str(selected), dry_run=True)
+
+            folder_plan = [
+                record.getMessage()
+                for record in folder_logs.records
+                if record.getMessage().startswith("Would delete duplicate")
+            ]
+            file_plan = [
+                record.getMessage()
+                for record in file_logs.records
+                if record.getMessage().startswith("Would delete duplicate")
+            ]
+            self.assertEqual(folder_plan, file_plan)
+            self.assertEqual(2, len(file_plan))
+            self.assertTrue(all(path.exists() for path in (selected, keeper, other)))
 
     def test_corruption_file_mode_validates_only_selected_file(self):
         from archivetools import checkmediacorruption
@@ -179,7 +275,7 @@ class TargetInterfaceTests(unittest.TestCase):
             self.assertTrue(source.exists())
             self.assertFalse((folder / "notes.txt.zip").exists())
 
-    def test_unzip_file_mode_keeps_selected_archive(self):
+    def test_unzip_file_mode_removes_verified_archive(self):
         from archivetools import convertzipstofolders
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -190,7 +286,7 @@ class TargetInterfaceTests(unittest.TestCase):
             args = SimpleNamespace(aes256=None, verbose=False)
             with mock.patch("archivetools.RunSummary.emit_lines"):
                 convertzipstofolders.unzip_and_verify(args, "file", str(archive))
-            self.assertTrue(archive.exists())
+            self.assertFalse(archive.exists())
             self.assertEqual(b"inside", (folder / "bundle" / "inside.txt").read_bytes())
 
     def test_unzip_rejects_non_zip_file_target(self):
@@ -228,6 +324,27 @@ class TargetInterfaceTests(unittest.TestCase):
                 convertfolderstozips.zip_and_verify(args, str(folder))
             self.assertFalse(source.exists())
             self.assertTrue((folder / "album.zip").exists())
+
+    def test_zip_folder_mode_ignores_hidden_subfolders(self):
+        from archivetools import convertfolderstozips
+
+        with tempfile.TemporaryDirectory() as temporary:
+            folder = Path(temporary)
+            visible = folder / "album"
+            hidden = folder / ".stfolder"
+            visible.mkdir()
+            hidden.mkdir()
+            (visible / "photo.jpg").write_bytes(b"photo")
+            (hidden / "marker").write_bytes(b"marker")
+            args = SimpleNamespace(aes256=None, verbose=False)
+
+            with mock.patch("archivetools.RunSummary.emit_lines"):
+                convertfolderstozips.zip_and_verify(args, str(folder))
+
+            self.assertFalse(visible.exists())
+            self.assertTrue((folder / "album.zip").exists())
+            self.assertTrue(hidden.exists())
+            self.assertFalse((folder / ".stfolder.zip").exists())
 
     def test_zip_single_folder_mode_archives_target_folder_itself(self):
         from archivetools import convertfolderstozips

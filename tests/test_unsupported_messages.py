@@ -16,7 +16,6 @@ class UnsupportedFileMessageTests(unittest.TestCase):
 
     def test_media_commands_use_same_message_for_selected_non_media_file(self):
         from archivetools import (
-            checkmediacorruption,
             deleteduplicates,
             organizebydate,
             setdates,
@@ -34,10 +33,6 @@ class UnsupportedFileMessageTests(unittest.TestCase):
 
             with self.assertLogs(level="WARNING") as captured:
                 deleteduplicates.process_file(str(source))
-            self.assert_standard_message(captured)
-
-            with self.assertLogs(level="WARNING") as captured:
-                checkmediacorruption.check_media_files(str(source))
             self.assert_standard_message(captured)
 
             with (

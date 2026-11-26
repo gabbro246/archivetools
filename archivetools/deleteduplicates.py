@@ -13,6 +13,26 @@ from archivetools import (
     resolve_target,
 )
 
+
+def _path_sort_key(path):
+    absolute_path = os.path.abspath(path)
+    return os.path.normcase(absolute_path), absolute_path
+
+
+def _date_sort_value(value):
+    try:
+        value = value.timestamp()
+    except AttributeError:
+        pass
+    except (OSError, OverflowError, TypeError, ValueError):
+        return 0.0
+
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def prioritize_file(files, mode="default", verbose=False):
     """
     Decide which file to KEEP among exact-duplicate files (same content hash).
@@ -37,15 +57,62 @@ def prioritize_file(files, mode="default", verbose=False):
                 dt = os.path.getmtime(f)
             except Exception:
                 dt = 0
-        dated.append((f, dt))
-    reverse = True if mode == "newest" else False
-    keep = sorted(dated, key=lambda t: t[1], reverse=reverse)[0][0]
+        dated.append((f, _date_sort_value(dt)))
+
+    preferred_date = (
+        max(date for _, date in dated)
+        if mode == "newest"
+        else min(date for _, date in dated)
+    )
+    tied_files = [f for f, date in dated if date == preferred_date]
+    keep = min(tied_files, key=_path_sort_key)
     if verbose:
         logging.debug(
             "Keeping representative duplicate: %s",
             os.path.basename(keep),
             extra={'target': os.path.basename(keep)},
         )
+    return keep
+
+
+def process_duplicate_group(files, mode="default", dry_run=False, verbose=False, summary=None):
+    """Keep the preferred file and remove every other file in one duplicate group."""
+    s = summary
+    keep = prioritize_file(files, mode=mode, verbose=verbose)
+    to_delete = sorted((f for f in files if f != keep), key=_path_sort_key)
+
+    for file_path in to_delete:
+        try:
+            size = os.path.getsize(file_path)
+        except OSError:
+            size = 0
+
+        if dry_run:
+            logging.info(
+                "Would delete duplicate (kept %s)",
+                keep,
+                extra={'target': os.path.basename(file_path)},
+            )
+            continue
+
+        try:
+            os.remove(file_path)
+            if s:
+                s.inc('deleted')
+                s.add_bytes('reclaimed_bytes', size)
+            logging.info(
+                "Deleted duplicate (kept %s)",
+                os.path.basename(keep),
+                extra={'target': os.path.basename(file_path)},
+            )
+        except Exception as e:
+            logging.error(
+                "Failed to delete duplicate: %s",
+                e,
+                extra={'target': os.path.basename(file_path)},
+            )
+            if s: s.inc('errors')
+
     return keep
 
 def process_folder(folder_path, mode="default", dry_run=False, verbose=False, summary=None):
@@ -78,37 +145,13 @@ def process_folder(folder_path, mode="default", dry_run=False, verbose=False, su
         if len(files) > largest_set:
             largest_set = len(files)
 
-        keep = prioritize_file(files, mode=mode, verbose=verbose)
-        to_delete = [f for f in files if f != keep]
-
-        for f in to_delete:
-            try:
-                size = os.path.getsize(f)
-            except OSError:
-                size = 0
-
-            if dry_run:
-                if verbose:
-                    logging.debug(
-                        "Would delete duplicate: %s (kept %s)",
-                        f, keep,
-                        extra={'target': os.path.basename(f)},
-                    )
-                continue
-
-            try:
-                os.remove(f)
-                if s:
-                    s.inc('deleted')
-                    s.add_bytes('reclaimed_bytes', size)
-                logging.info(
-                    "Deleted duplicate (kept %s)",
-                    os.path.basename(keep),
-                    extra={'target': os.path.basename(f)},
-                )
-            except Exception as e:
-                logging.error("Failed to delete duplicate: %s", e, extra={'target': os.path.basename(f)})
-                if s: s.inc('errors')
+        process_duplicate_group(
+            files,
+            mode=mode,
+            dry_run=dry_run,
+            verbose=verbose,
+            summary=s,
+        )
 
     # record a few metrics
     if s:
@@ -116,7 +159,7 @@ def process_folder(folder_path, mode="default", dry_run=False, verbose=False, su
         s.set('mode', mode)
 
 def process_file(file_path, mode="default", dry_run=False, verbose=False, summary=None):
-    """Delete only the target file when a preferred identical copy exists."""
+    """Process the duplicate group containing the selected file."""
     s = summary
     name = os.path.basename(file_path)
     extension = os.path.splitext(name)[1].lower()
@@ -131,6 +174,7 @@ def process_file(file_path, mode="default", dry_run=False, verbose=False, summar
         if s: s.inc('errors')
         return
 
+    file_path = os.path.abspath(file_path)
     candidates = [file_path]
     if s:
         s.inc('scanned')
@@ -166,34 +210,17 @@ def process_file(file_path, mode="default", dry_run=False, verbose=False, summar
     if s:
         s.inc('duplicate_sets')
         s.set('largest_set', len(candidates))
-    keep = prioritize_file(candidates, mode=mode, verbose=verbose)
-    if keep == file_path:
-        logging.info(
-            "Selected file is the preferred copy; other files were left unchanged.",
-            extra={'target': name},
-        )
-        return
-
-    try:
-        size = os.path.getsize(file_path)
-    except OSError:
-        size = 0
-    if dry_run:
-        logging.info("Would delete duplicate (kept %s)", os.path.basename(keep), extra={'target': name})
-        return
-    try:
-        os.remove(file_path)
-        if s:
-            s.inc('deleted')
-            s.add_bytes('reclaimed_bytes', size)
-        logging.info("Deleted duplicate (kept %s)", os.path.basename(keep), extra={'target': name})
-    except Exception as exc:
-        logging.error("Failed to delete duplicate: %s", exc, extra={'target': name})
-        if s: s.inc('errors')
+    process_duplicate_group(
+        candidates,
+        mode=mode,
+        dry_run=dry_run,
+        verbose=verbose,
+        summary=s,
+    )
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Removes duplicate media. A file target can remove only that file; a folder target deduplicates its full tree.",
+        description="Removes duplicate media. A file target processes its duplicate group; a folder target processes every group in its tree.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter
     )
     parser.add_argument('-v', '--version', action='version', version=f'ArchiveTools {__version__}')

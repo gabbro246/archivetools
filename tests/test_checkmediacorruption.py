@@ -395,6 +395,22 @@ class MediaValidationTests(unittest.TestCase):
         self.assertEqual(2, summary["unsupported"])
         self.assertEqual(1, summary["error"])
 
+    def test_unsupported_file_uses_same_reporting_as_folder_mode(self):
+        unsupported = self.make_file("notes.txt")
+
+        with mock.patch.object(checker.logging, "log") as file_log:
+            file_summary = checker.check_media_files(str(unsupported))
+        with mock.patch.object(checker.logging, "log") as folder_log:
+            folder_summary = checker.check_media_files(str(self.folder))
+
+        self.assertEqual(file_log.call_args.args, folder_log.call_args.args)
+        self.assertEqual(
+            file_log.call_args.kwargs["extra"]["details"],
+            folder_log.call_args.kwargs["extra"]["details"],
+        )
+        self.assertEqual(1, file_summary["unsupported"])
+        self.assertEqual(1, folder_summary["unsupported"])
+
     def test_clean_folder_logs_only_all_ok(self):
         nested = self.folder / "album" / "day"
         nested.mkdir(parents=True)

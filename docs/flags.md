@@ -22,17 +22,17 @@
 
 ### Target Behavior
 
-When a selected file is unsupported, every command reports: `Selected file is not supported by this command.`
+Commands that reject a selected file report: `Selected file is not supported by this command.` The corruption checker reports unsupported files in its grouped results in both target modes.
 
 | Command                     | File target                                                      | Folder target                                                   |
 | --------------------------- | ---------------------------------------------------------------- | --------------------------------------------------------------- |
 | `organizebydate`            | Organizes only that media file.                                  | Organizes media files directly inside the folder.               |
-| `flattenfolder`             | Moves only that file one directory level upward.                 | Moves files from subfolders into the target folder.             |
-| `convertfolderstozips`      | Not accepted; the command exits with an error.                   | Converts immediate subfolders by default; `--single` converts the target folder itself. Verified source folders are removed. |
-| `convertzipstofolders`      | Extracts a `.zip` file and keeps the selected archive. Other file types cause an error. | Extracts immediate ZIPs and removes verified archives.          |
-| `deleteduplicates`          | May remove only the selected file if a preferred copy exists.    | Recursively removes duplicate groups from the folder tree.      |
+| `flattenfolder`             | Moves only that file one level up and removes its source folder if empty. | Moves files from subfolders into the target folder.             |
+| `convertfolderstozips`      | Not accepted; the command exits with an error.                   | Converts non-hidden immediate subfolders by default; `--single` converts the target folder itself. Verified source folders are removed. |
+| `convertzipstofolders`      | Extracts a `.zip` file and removes it after verification. Other file types cause an error. | Extracts immediate ZIPs and removes verified archives.          |
+| `deleteduplicates`          | Processes the selected file's full duplicate group.              | Recursively removes duplicate groups from the folder tree.      |
 | `setdates`                  | Updates only that supported media file and its sidecars.         | Updates supported media files directly inside the folder.       |
-| `cleanup`                   | Checks only that file for junk or an empty sidecar.              | Recursively cleans files and folders.                            |
+| `cleanup`                   | Checks that file and removes parent folders made empty by its removal. | Recursively cleans files and folders.                            |
 | `checkmediacorruption`      | Validates only that file.                                        | Recursively validates all files.                                |
 
 ### `--mode` Options
