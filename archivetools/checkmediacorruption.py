@@ -1,13 +1,16 @@
 import argparse
+import copy
 import logging
 import os
 import shutil
 import subprocess
 import threading
+import time
 import warnings
 import xml.etree.ElementTree as ElementTree
 import zipfile
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from datetime import datetime
 from enum import Enum
 
 from PIL import Image, ImageFile, UnidentifiedImageError
@@ -17,7 +20,9 @@ from archivetools import (
     MEDIA_EXTENSIONS,
     OTHER_EXTENSIONS,
     VIDEO_EXTENSIONS,
+    ColoredFormatter,
     RunSummary,
+    format_duration,
     resolve_target,
     __version__,
 )
@@ -46,6 +51,74 @@ MOVE_FOLDERS = {
     ValidationStatus.CORRUPT: "CORRUPT",
 }
 MOVE_FOLDER_NAMES = frozenset(MOVE_FOLDERS.values())
+
+
+RESULT_LOG_NAMES = {
+    ValidationStatus.CORRUPT: "CORRUPT",
+    ValidationStatus.READABLE_DAMAGED: "DAMAGED",
+    ValidationStatus.UNSUPPORTED: "SKIPPED",
+    ValidationStatus.ERROR: "ERROR",
+}
+
+
+class ScanLogFormatter(ColoredFormatter):
+    def __init__(self, split_logs=False):
+        super().__init__()
+        self.split_logs = split_logs
+
+    @classmethod
+    def _colored_line(cls, level_name, text):
+        return text
+
+    def format(self, record):
+        if self.split_logs:
+            record = copy.copy(record)
+            record.details = ()
+        return super().format(record)
+
+
+@contextmanager
+def _scan_logs(target, split_logs=False):
+    """Reserve a unique log set and close every stream even if a scan fails."""
+    folder = os.path.dirname(target) if os.path.isfile(target) else target
+    folder_name = os.path.basename(folder) or "root"
+    timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
+    base = os.path.join(
+        os.getcwd(), f"archivetools_checkmediacorruption_{folder_name}_{timestamp}"
+    )
+    suffixes = [""] + (list(RESULT_LOG_NAMES.values()) if split_logs else [])
+    counter = 0
+    while True:
+        stem = f"{base}_{counter}" if counter else base
+        paths = [f"{stem}{'_' + suffix if suffix else ''}.log" for suffix in suffixes]
+        streams = []
+        try:
+            for path in paths:
+                streams.append(open(path, "x", encoding="utf-8"))
+        except OSError as exc:
+            for path, stream in zip(paths, streams):
+                stream.close()
+                os.unlink(path)
+            if isinstance(exc, FileExistsError):
+                counter += 1
+                continue
+            raise
+        break
+
+    with ExitStack() as stack:
+        for stream in streams:
+            stack.enter_context(stream)
+        main_log = streams[0]
+        main_log.write(os.path.abspath(target) + "\n\n")
+        main_log.flush()
+        handler = logging.StreamHandler(main_log)
+        handler.setFormatter(ScanLogFormatter(split_logs))
+        logger = logging.getLogger()
+        logger.addHandler(handler)
+        stack.callback(handler.close)
+        stack.callback(logger.removeHandler, handler)
+        result_logs = dict(zip(RESULT_LOG_NAMES, streams[1:]))
+        yield set(paths), result_logs
 
 
 PILLOW_IMAGE_EXTENSIONS = {
@@ -444,8 +517,10 @@ def _log_folder_result(
     damaged_files,
     failed_files,
     move_failed=False,
+    duration=0,
 ):
     checked = sum(counts.values())
+    timing = f"in {format_duration(duration)}"
     passed = counts[ValidationStatus.OK]
     damaged = counts[ValidationStatus.READABLE_DAMAGED]
     corrupt = counts[ValidationStatus.CORRUPT]
@@ -457,13 +532,13 @@ def _log_folder_result(
     if not damaged and not failed and not skipped:
         logging.log(
             logging.INFO,
-            f"{checked} checked — all OK.",
+            f"{checked} checked {timing} — all OK.",
             extra={"target": folder_path},
         )
         return
 
     message = (
-        f"{checked} checked — {passed} passed, {damaged} readable damaged, "
+        f"{checked} checked {timing} — {passed} passed, {damaged} readable damaged, "
         f"{failed} failed ({corrupt} corrupt, {errors} {error_word}), "
         f"{skipped} skipped."
     )
@@ -486,22 +561,28 @@ def _log_folder_result(
     )
 
 
-def check_media_files(target, verbose=False, summary=None, move=False):
+def check_media_files(
+    target, verbose=False, summary=None, move=False, excluded_paths=None, result_logs=None,
+):
     summary = summary or RunSummary()
     file_target = os.path.isfile(target)
     moved_paths = set()
+    excluded_paths = excluded_paths or set()
+    result_logs = result_logs or {}
     if file_target:
         walks = [(os.path.dirname(target), [], [os.path.basename(target)])]
     else:
         walks = os.walk(target)
 
     for root, directories, files in walks:
+        ignored_paths = moved_paths | excluded_paths
         files = [
             name for name in files
-            if os.path.abspath(os.path.join(root, name)) not in moved_paths
+            if os.path.abspath(os.path.join(root, name)) not in ignored_paths
         ]
         if not files:
             continue
+        folder_started = time.monotonic()
         should_move_files = move and not _is_in_move_folder(root)
 
         summary.inc("folders_scanned")
@@ -517,6 +598,8 @@ def check_media_files(target, verbose=False, summary=None, move=False):
             status, _ = validate_media_file(file_path)
             _record_result(summary, status)
             counts[status] += 1
+            if status in result_logs:
+                result_logs[status].write(os.path.abspath(file_path) + "\n")
 
             if status is ValidationStatus.UNSUPPORTED:
                 extension = os.path.splitext(name)[1].lower()
@@ -547,6 +630,9 @@ def check_media_files(target, verbose=False, summary=None, move=False):
                         name = _moved_file_detail(name, destination)
                 failed_files.append((status.value, name))
 
+        # Publish paths before the folder completion line becomes visible.
+        for result_log in result_logs.values():
+            result_log.flush()
         _log_folder_result(
             os.path.basename(target) if file_target else os.path.relpath(root, target),
             counts,
@@ -554,6 +640,7 @@ def check_media_files(target, verbose=False, summary=None, move=False):
             damaged_files,
             failed_files,
             move_failed,
+            duration=time.monotonic() - folder_started,
         )
 
     return summary
@@ -574,6 +661,11 @@ def main():
         action="store_true",
         help="Move readable-damaged and corrupt files into DAMAGED and CORRUPT subfolders",
     )
+    parser.add_argument(
+        "--split-logs",
+        action="store_true",
+        help="Save individual result paths in separate CORRUPT, DAMAGED, SKIPPED, and ERROR logs",
+    )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
 
@@ -589,7 +681,18 @@ def main():
     logging.getLogger("PIL").setLevel(logging.WARNING)
     logging.getLogger("pillow_heif").setLevel(logging.WARNING)
 
-    summary = check_media_files(target, verbose=args.verbose, move=args.move)
+    try:
+        with _scan_logs(target, split_logs=args.split_logs) as (paths, result_logs):
+            summary = check_media_files(
+                target, verbose=args.verbose, move=args.move,
+                excluded_paths=paths, result_logs=result_logs,
+            )
+            _emit_summary(summary, target_kind, move=args.move)
+    except OSError as exc:
+        parser.exit(1, f"Could not complete scan logging: {exc}\n")
+
+
+def _emit_summary(summary, target_kind, move=False):
     scanned = summary["scanned"] or 0
     ok = summary["ok"] or 0
     readable_damaged = summary["readable_damaged"] or 0
@@ -607,7 +710,7 @@ def main():
         )
     ]
 
-    if args.move:
+    if move:
         moved = summary["moved"] or 0
         move_errors = summary["move_errors"] or 0
         moved_word = "file" if moved == 1 else "files"

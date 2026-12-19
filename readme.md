@@ -75,11 +75,15 @@ cleanup TARGET [--dry-run] [--verbose]
 
 This script checks exactly one file when given a file target, or recursively checks every file under a folder target. Recognized images and RAW photos are fully decoded, videos are decoded from beginning to end with FFmpeg, and GPX/KML/KMZ files are parsed. Files outside the recognized media extension list are reported as `UNSUPPORTED`. Each file is classified as `OK`, `READABLE_DAMAGED`, `CORRUPT`, `UNSUPPORTED`, or `ERROR`; only files that complete strict format-specific validation count as OK. JPEGs with an allowlisted truncation error are reported as readable but damaged only when complete tolerant Pillow decoding and an independent FFmpeg frame decode both succeed. Every frame of multi-frame images is checked.
 
-FFmpeg must be installed and available on `PATH` for video validation. One grouped result is logged per folder containing files. Skipped extensions and each readable-damaged, corrupt, or error file are shown as color-coded tree entries below the folder result. Folders where everything passes simply report that all files are OK. Use `--move` to move readable-damaged files into a `DAMAGED` subfolder and corrupt files into a `CORRUPT` subfolder beside the originals. Existing files are never overwritten.
+FFmpeg must be installed and available on `PATH` for video validation. One grouped result, including elapsed time, is logged per folder containing files. Skipped extensions and each readable-damaged, corrupt, or error file are shown as color-coded tree entries below the folder result. Folders where everything passes simply report that all files are OK. Use `--move` to move readable-damaged files into a `DAMAGED` subfolder and corrupt files into a `CORRUPT` subfolder beside the originals. Existing files are never overwritten.
 
 ```bash
-checkmediacorruption TARGET [--move] [--verbose]
+checkmediacorruption TARGET [--move] [--split-logs] [--verbose]
 ```
+
+Every scan saves a log in the directory where you run the command, named `archivetools_checkmediacorruption_FOLDER_YYYYMMDDHHMMSS.log` using the scan's start time. `FOLDER` is the checked folder's name (or the parent folder for a file target). A numbered suffix prevents overwriting logs from scans started in the same second. The first line contains the full target path, followed by the console results and summary. Logs update after each folder finishes; the current scan's log files are excluded from checking.
+
+Use `--split-logs` to keep only general progress and summaries in the main log. Matching `_CORRUPT.log`, `_DAMAGED.log`, `_SKIPPED.log`, and `_ERROR.log` files list the original absolute paths, one per line, with no headings. Empty categories produce empty files. With `--move`, these paths still refer to the files' locations before moving. Console details remain visible.
 
 ---
 

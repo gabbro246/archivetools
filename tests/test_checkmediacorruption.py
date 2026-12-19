@@ -14,6 +14,9 @@ class MediaValidationTests(unittest.TestCase):
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.folder = Path(self.temp_dir.name)
+        timer = mock.patch.object(checker.time, "monotonic", return_value=0)
+        timer.start()
+        self.addCleanup(timer.stop)
 
     def tearDown(self):
         self.temp_dir.cleanup()
@@ -372,7 +375,7 @@ class MediaValidationTests(unittest.TestCase):
         level, message = folder_log.call_args.args
         self.assertEqual(checker.logging.ERROR, level)
         self.assertEqual(
-            "6 checked — 1 passed, 1 readable damaged, "
+            "6 checked in 00:00:00 — 1 passed, 1 readable damaged, "
             "2 failed (1 corrupt, 1 error), 2 skipped.",
             message,
         )
@@ -426,7 +429,7 @@ class MediaValidationTests(unittest.TestCase):
 
         folder_log.assert_called_once_with(
             checker.logging.INFO,
-            "1 checked — all OK.",
+            "1 checked in 00:00:00 — all OK.",
             extra={"target": str(Path("album") / "day")},
         )
 

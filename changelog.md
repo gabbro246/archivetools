@@ -1,3 +1,8 @@
+## 4.1.0
+
+- Media checks now save dated logs as each folder finishes and show time spent per folder.
+- Added `--split-logs` to save separate lists of corrupt, damaged, skipped, and error files.
+
 ## 4.0.3
 
 - Verified ZIP files are now removed whether one ZIP or a folder is selected.
