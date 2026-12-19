@@ -75,15 +75,23 @@ cleanup TARGET [--dry-run] [--verbose]
 
 This script checks exactly one file when given a file target, or recursively checks every file under a folder target. Recognized images and RAW photos are fully decoded, videos are decoded from beginning to end with FFmpeg, and GPX/KML/KMZ files are parsed. Files outside the recognized media extension list are reported as `UNSUPPORTED`. Each file is classified as `OK`, `READABLE_DAMAGED`, `CORRUPT`, `UNSUPPORTED`, or `ERROR`; only files that complete strict format-specific validation count as OK. JPEGs with an allowlisted truncation error are reported as readable but damaged only when complete tolerant Pillow decoding and an independent FFmpeg frame decode both succeed. Every frame of multi-frame images is checked.
 
-FFmpeg must be installed and available on `PATH` for video validation. One grouped result, including elapsed time, is logged per folder containing files. Skipped extensions and each readable-damaged, corrupt, or error file are shown as color-coded tree entries below the folder result. Folders where everything passes simply report that all files are OK. Use `--move` to move readable-damaged files into a `DAMAGED` subfolder and corrupt files into a `CORRUPT` subfolder beside the originals. Existing files are never overwritten.
+FFmpeg must be installed and available on `PATH` for video validation. One grouped result, including elapsed time, is logged per folder containing files. By default and with `--logs`, skipped extensions and each readable-damaged, corrupt, or error file are shown as color-coded tree entries below the folder result. Folders where everything passes simply report that all files are OK. Use `--move` to move readable-damaged files into a `DAMAGED` subfolder and corrupt files into a `CORRUPT` subfolder beside the originals. Existing files are never overwritten.
 
 ```bash
-checkmediacorruption TARGET [--move] [--split-logs] [--verbose]
+checkmediacorruption TARGET [--move] [--logs | --split-logs | --all-logs] [--verbose]
 ```
 
-Every scan saves a log in the directory where you run the command, named `archivetools_checkmediacorruption_FOLDER_YYYYMMDDHHMMSS.log` using the scan's start time. `FOLDER` is the checked folder's name (or the parent folder for a file target). A numbered suffix prevents overwriting logs from scans started in the same second. The first line contains the full target path, followed by the console results and summary. Logs update after each folder finishes; the current scan's log files are excluded from checking.
+Logging to files is off by default; console results are always shown. Choose one logging option:
 
-Use `--split-logs` to keep only general progress and summaries in the main log. Matching `_CORRUPT.log`, `_DAMAGED.log`, `_SKIPPED.log`, and `_ERROR.log` files list the original absolute paths, one per line, with no headings. Empty categories produce empty files. With `--move`, these paths still refer to the files' locations before moving. Console details remain visible.
+| Flag | Files saved |
+| --- | --- |
+| `--logs` | One log matching the console results, including folder details and the final summary. |
+| `--split-logs` | A simplified main log with folder progress and the final summary, plus `CORRUPT`, `DAMAGED`, and `ERROR` files. |
+| `--all-logs` | The same simplified main log and category files, plus `SKIPPED` and `OK` files. |
+
+Logs are saved in the directory where you run the command, named `archivetools_checkmediacorruption_FOLDER_YYYYMMDDHHMMSS.log` using the scan's start time. `FOLDER` is the checked folder's name (or the parent folder for a file target). A numbered suffix prevents overwriting logs from scans started in the same second. The main log starts with the full target path. Logs update after each folder finishes; the current scan's log files are excluded from checking.
+
+Category files add a suffix such as `_CORRUPT.log` and list the original absolute paths, one per line. Each ends with a summary when the scan completes, such as `SUMMARY: 2 corrupt files.` or `SUMMARY: No corrupt files.` With `--move`, these paths still refer to the files' locations before moving. With `--split-logs` or `--all-logs`, the console matches the simplified main log: folder progress and summaries, without individual file details or skipped-extension lists, even with `--verbose`.
 
 ---
 

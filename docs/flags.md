@@ -14,7 +14,9 @@
 | `-y`, `--year`     | Organize by year (e.g., `YYYY`).                                                                                                                 | yes\*    | `organizebydate.py`                                       |
 | `--force`          | Force overwrite of all timestamps, even if they already exist.                                                                                   |          | `setdates.py`                                             |
 | `--move`           | Move readable-damaged and corrupt files into `DAMAGED` and `CORRUPT` subfolders without overwriting existing files.                              |          | `checkmediacorruption.py`                                 |
-| `--split-logs`    | Save individual media check paths in separate CORRUPT, DAMAGED, SKIPPED, and ERROR logs.                                                           |          | `checkmediacorruption.py`                                 |
+| `--logs`          | Save media check console results and summary in one log file. | | `checkmediacorruption.py` |
+| `--split-logs`    | Save a simplified main log plus CORRUPT, DAMAGED, and ERROR path lists. | | `checkmediacorruption.py` |
+| `--all-logs`      | Save a simplified main log plus CORRUPT, DAMAGED, ERROR, SKIPPED, and OK path lists. | | `checkmediacorruption.py` |
 | `--dry-run`        | Preview changes without modifying files or metadata.                                                                                             |          | `cleanup.py`, `setdates.py`, `deleteduplicates.py`        |
 | `--midnight-shift` | Treat early morning times (e.g., 00:00–03:00) as belonging to the previous day. Optional value in hours. Defaults to 3h if used without a value. |          | `organizebydate.py`                                       |
 | `--aes256`         | Enable AES-256 encryption or decryption. Optionally supply a password directly. If omitted, you will be prompted.                                |          | `convertfolderstozips.py`, `convertzipstofolders.py`      |

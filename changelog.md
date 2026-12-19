@@ -1,3 +1,13 @@
+## 4.1.2
+
+- `--split-logs` and `--all-logs` now keep console output to folder progress and summaries, with file details saved in the separate logs.
+
+## 4.1.1
+
+- Logging is now off by default. Use `--logs` for one scan log.
+- `--split-logs` saves a summary plus problem-file lists; `--all-logs` also includes skipped and OK files.
+- Each file list now ends with a count or a clear message when none were found.
+
 ## 4.1.0
 
 - Media checks now save dated logs as each folder finishes and show time spent per folder.

@@ -1,5 +1,4 @@
 import argparse
-import copy
 import logging
 import os
 import shutil
@@ -58,35 +57,40 @@ RESULT_LOG_NAMES = {
     ValidationStatus.READABLE_DAMAGED: "DAMAGED",
     ValidationStatus.UNSUPPORTED: "SKIPPED",
     ValidationStatus.ERROR: "ERROR",
+    ValidationStatus.OK: "OK",
 }
 
 
 class ScanLogFormatter(ColoredFormatter):
-    def __init__(self, split_logs=False):
-        super().__init__()
-        self.split_logs = split_logs
-
     @classmethod
     def _colored_line(cls, level_name, text):
         return text
 
-    def format(self, record):
-        if self.split_logs:
-            record = copy.copy(record)
-            record.details = ()
-        return super().format(record)
-
 
 @contextmanager
-def _scan_logs(target, split_logs=False):
-    """Reserve a unique log set and close every stream even if a scan fails."""
+def _scan_logs(target, mode=None):
+    """Reserve an optional log set and close every stream even if a scan fails."""
+    if mode is None:
+        yield set(), {}
+        return
+    result_names = {
+        status: name for status, name in RESULT_LOG_NAMES.items()
+        if mode == "all" or (
+            mode == "split"
+            and status in (
+                ValidationStatus.CORRUPT,
+                ValidationStatus.READABLE_DAMAGED,
+                ValidationStatus.ERROR,
+            )
+        )
+    }
     folder = os.path.dirname(target) if os.path.isfile(target) else target
     folder_name = os.path.basename(folder) or "root"
     timestamp = datetime.now().strftime("%Y%m%d%H%M%S")
     base = os.path.join(
         os.getcwd(), f"archivetools_checkmediacorruption_{folder_name}_{timestamp}"
     )
-    suffixes = [""] + (list(RESULT_LOG_NAMES.values()) if split_logs else [])
+    suffixes = [""] + list(result_names.values())
     counter = 0
     while True:
         stem = f"{base}_{counter}" if counter else base
@@ -112,12 +116,12 @@ def _scan_logs(target, split_logs=False):
         main_log.write(os.path.abspath(target) + "\n\n")
         main_log.flush()
         handler = logging.StreamHandler(main_log)
-        handler.setFormatter(ScanLogFormatter(split_logs))
+        handler.setFormatter(ScanLogFormatter())
         logger = logging.getLogger()
         logger.addHandler(handler)
         stack.callback(handler.close)
         stack.callback(logger.removeHandler, handler)
-        result_logs = dict(zip(RESULT_LOG_NAMES, streams[1:]))
+        result_logs = dict(zip(result_names, streams[1:]))
         yield set(paths), result_logs
 
 
@@ -518,6 +522,7 @@ def _log_folder_result(
     failed_files,
     move_failed=False,
     duration=0,
+    show_details=True,
 ):
     checked = sum(counts.values())
     timing = f"in {format_duration(duration)}"
@@ -557,12 +562,13 @@ def _log_folder_result(
     logging.log(
         level,
         message,
-        extra={"target": folder_path, "details": details},
+        extra={"target": folder_path, "details": details if show_details else ()},
     )
 
 
 def check_media_files(
     target, verbose=False, summary=None, move=False, excluded_paths=None, result_logs=None,
+    show_details=True,
 ):
     summary = summary or RunSummary()
     file_target = os.path.isfile(target)
@@ -641,6 +647,7 @@ def check_media_files(
             failed_files,
             move_failed,
             duration=time.monotonic() - folder_started,
+            show_details=show_details,
         )
 
     return summary
@@ -661,10 +668,18 @@ def main():
         action="store_true",
         help="Move readable-damaged and corrupt files into DAMAGED and CORRUPT subfolders",
     )
-    parser.add_argument(
-        "--split-logs",
-        action="store_true",
-        help="Save individual result paths in separate CORRUPT, DAMAGED, SKIPPED, and ERROR logs",
+    log_options = parser.add_mutually_exclusive_group()
+    log_options.add_argument(
+        "--logs", dest="log_mode", action="store_const", const="single",
+        help="Save the console results in one log file",
+    )
+    log_options.add_argument(
+        "--split-logs", dest="log_mode", action="store_const", const="split",
+        help="Save simplified scan progress and separate CORRUPT, DAMAGED, and ERROR logs",
+    )
+    log_options.add_argument(
+        "--all-logs", dest="log_mode", action="store_const", const="all",
+        help="Save simplified scan progress and CORRUPT, DAMAGED, ERROR, SKIPPED, and OK logs",
     )
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
@@ -682,14 +697,32 @@ def main():
     logging.getLogger("pillow_heif").setLevel(logging.WARNING)
 
     try:
-        with _scan_logs(target, split_logs=args.split_logs) as (paths, result_logs):
+        with _scan_logs(target, mode=args.log_mode) as (paths, result_logs):
             summary = check_media_files(
                 target, verbose=args.verbose, move=args.move,
                 excluded_paths=paths, result_logs=result_logs,
+                show_details=args.log_mode not in ("split", "all"),
             )
+            _write_result_summaries(summary, result_logs)
             _emit_summary(summary, target_kind, move=args.move)
     except OSError as exc:
         parser.exit(1, f"Could not complete scan logging: {exc}\n")
+
+
+def _write_result_summaries(summary, result_logs):
+    labels = {
+        ValidationStatus.CORRUPT: ("corrupt file", "corrupt files"),
+        ValidationStatus.READABLE_DAMAGED: ("readable-damaged file", "readable-damaged files"),
+        ValidationStatus.UNSUPPORTED: ("skipped file", "skipped files"),
+        ValidationStatus.ERROR: ("file with errors", "files with errors"),
+        ValidationStatus.OK: ("OK file", "OK files"),
+    }
+    for status, stream in result_logs.items():
+        count = summary[status.value.lower()] or 0
+        singular, plural = labels[status]
+        message = f"{count} {singular if count == 1 else plural}" if count else f"No {plural}"
+        stream.write(f"SUMMARY: {message}.\n")
+        stream.flush()
 
 
 def _emit_summary(summary, target_kind, move=False):
